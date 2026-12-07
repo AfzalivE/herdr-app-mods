@@ -1,17 +1,33 @@
-import { div } from "gpui-kit";
-import { v_flex, h_flex, Scrollbar, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
+import { div, svg } from "gpui-kit";
+import { v_flex, h_flex, Scrollbar, v_virtual_list, VirtualListScrollHandle, ScrollHandle, TextareaState, Textarea } from "gpui-base";
 import { watchFolder, theme, settings, shared, setShared } from "herdr";
 import { loadChanges, loadDiffs, viewKey, currentKey } from "./git.js";
+import { loadComments, saveComments, target, format, pasteToAgent } from "./comments.js";
 
-const FILE_ROW = 32, GAP_ROW = 24, LINE_ROW = 20;
+const FILE_ROW = 32, GAP_ROW = 24, LINE_ROW = 20, GUTTER = 55;
+const COMMENT_HEAD = 26, COMMENT_LINE = 18, COMMENT_PAD = 10, COMMENT_LINES = 12;
+// The comment box is a list row, and rows take no handlers: the list's own press handler finds
+// its buttons by these offsets from the row's top left.
+const BOX = { row: 168, card: 12, inset: 10, text: 88, buttonsTop: 130, buttonsHeight: 26 };
+const BOX_BUTTONS = [{ id: "save", label: "Save", hint: "↵", w: 70 }, { id: "cancel", label: "Cancel", hint: "Esc", w: 84 }, { id: "delete", label: "Delete", hint: null, w: 64 }];
+// A comment card's edit and delete icons, at its top right while the pointer is on it.
+const CARD = { left: 12, max: 720, inset: 8, top: COMMENT_PAD / 2 + 1, icon: 22 };
+const CARD_BUTTONS = [{ id: "edit", w: CARD.icon }, { id: "delete", w: CARD.icon }];
+const isLine = (row) => row?.kind === "+" || row?.kind === "-" || row?.kind === " ";
 
 // The review pane: every changed file's diff in one list, for the repository in its props.
 // It follows the panel's scope, commit and file picks, and tells the panel which file is at its top.
+// The "+" on a line number (clicked, or dragged over a range) opens a comment box under the lines;
+// comments go to the tab's agent.
 export class Review {
   constructor({ root, on }, cx) {
     this.root = root; this.on = on ?? null;
     this.files = []; this.diffs = {}; this.collapsed = new Set(); this.rows = []; this.sizes = []; this.tops = []; this.width = 300;
-    this.scroll = VirtualListScrollHandle.new();
+    this.comments = loadComments(this.root, this.on); this.selected = null; this.hover = null; this.editing = null;
+    this.hoverCard = null; this.listOpen = false; this.hoverItem = null; this.bodyWidth = 600;
+    this.scroll = VirtualListScrollHandle.new(); this.scrollX = ScrollHandle.new(); this.handle = cx.focus_handle();
+    this.composer = TextareaState.new({ placeholder: "Leave a comment", rows: 4 });
+    this.composer.on("submit", (_e, cx) => this.saveComment(cx));
     this.refresh(cx);
     this.watch(cx);
     cx.timer.every(10000, (cx) => this.refresh(cx));
@@ -26,18 +42,29 @@ export class Review {
     const commit = this.commits?.find((c) => c.hash === this.commit);
     const title = commit ? `${commit.short} ${commit.subject}` : this.scope === "branch" ? (this.base ? `${this.branch} vs ${this.base.ref}` : "Branch") : "Uncommitted changes";
     const empty = this.error || (this.loading && !this.files.length ? "Loading changes…" : "No changes");
-    return v_flex().id("branch-review").size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(13)
+    return v_flex().id("branch-review").size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(13).track_focus(this.handle)
+      .on_key_down((e, cx) => this.key(e, cx))
       .child(h_flex().h(36).flex_none().px(12).gap(8).items_center().border_b(1).border_color(t.border)
         .child(div().flex_1().min_w(0).truncate().font_semibold().child(title))
         .child(div().px(5).py(1).rounded(4).border_1().border_color(t.border).text_size(10).text_color(t.muted).child(`${this.files.length} files`))
         .child(div().text_size(11).text_color(t.ansi2).child(`+${add}`)).child(div().text_size(11).text_color(t.ansi1).child(`−${del}`)))
-      .child(div().flex_1().min_h(0).relative()
-        .child(div().id("review-diff-x").size_full().overflow_x_scrollbar()
+      .child(div().id("review-body").flex_1().min_h(0).relative()
+        .on_mouse_down("left", (e, cx) => this.press(e, cx))
+        .on_mouse_move((e, cx) => this.move(e, cx))
+        .on_window_mouse_up("left", (_e, cx) => this.release(cx))
+        .on_size_change((size, cx) => {
+          const width = size.width / (Number(settings().zoom) || 1);
+          if (Math.abs(width - this.bodyWidth) > 1) { this.bodyWidth = width; cx.notify(); }
+        })
+        .on_hover((hovered, cx) => { if (!hovered && (this.hover !== null || this.hoverCard !== null)) { this.hover = null; this.hoverCard = null; cx.notify(); } })
+        .child(div().id("review-diff-x").size_full().overflow_x_scrollbar().track_scroll(this.scrollX)
           .child(div().w_full().min_w(this.width).h_full().child(v_virtual_list("review-diff", this.rows.length, this.sizes, (i) => this.rows[i].key,
-            (range) => this.rows.slice(range.start, range.end).map((row) => this.row(row, t))).track_scroll(this.scroll)
-            .on_item_click((key, cx) => { if (key.startsWith("f:")) this.toggle(key.slice(2), cx); }).size_full())))
+            (range) => this.rows.slice(range.start, range.end).map((row, k) => this.row(row, range.start + k, t))).track_scroll(this.scroll)
+            .on_item_click((key, cx) => this.clickItem(key, cx)).size_full())))
         .child(Scrollbar.vertical("review-diff").viewport_from_layout().absolute().inset_0())
-        .when(!this.files.length, (e) => e.child(div().absolute().top(8).px(12).text_color(t.dim).child(empty))));
+        .when(!this.files.length, (e) => e.child(div().absolute().top(8).px(12).text_color(t.dim).child(empty)))
+        .when(this.listOpen && this.comments.length > 0, (e) => e.child(this.commentList(t))))
+      .when(this.comments.length > 0 || Boolean(this.note), (e) => e.child(this.commentBar(t)));
   }
 
   view() { return shared(viewKey(this.root, this.on)) ?? { scope: "uncommitted", commit: null, jump: null }; }
@@ -52,7 +79,7 @@ export class Review {
   refresh(cx) {
     if (this.loading) { this.again = true; return; }
     const view = this.view(), current = selection(view);
-    if (current !== this.selection) { this.files = []; this.diffs = {}; this.collapsed.clear(); this.build(); }
+    if (current !== this.selection) { this.files = []; this.diffs = {}; this.collapsed.clear(); this.selected = null; this.build(); }
     this.selection = current; this.scope = view.scope; this.loading = true; this.again = false;
     cx.spawn(async (cx) => {
       try {
@@ -71,34 +98,55 @@ export class Review {
     cx.notify();
   }
 
-  // Flattens the files into list rows: a header per file, then its hunks with the count of
-  // unchanged lines skipped before each one.
+  // Flattens the files into list rows: a header per file, its hunks with the count of unchanged
+  // lines skipped before each one, and each comment under the line it is anchored to. A comment
+  // whose line is gone shows under its file's header, or at the top when its file is gone.
   build() {
-    const rows = [], sizes = [];
+    const rows = [], sizes = [], paths = new Set(this.files.map((f) => f.path));
     let width = 300;
-    const push = (row, size) => { rows.push(row); sizes.push(size); };
+    const push = (row) => { rows.push(row); sizes.push(row.size); };
+    const editing = this.editing;
+    const commentRow = (c, fi, outdated) => editing?.id === c.id ? composerRow(fi) : { kind: "comment", key: `c:${c.id}`, comment: c, fi, outdated, size: commentSize(c) };
+    const composerRow = (fi) => ({ kind: "composer", key: "composer", fi, size: BOX.row });
+    const fresh = editing && !editing.id ? editing.target : null;
+    this.comments.filter((c) => !paths.has(c.path)).forEach((c) => push(commentRow(c, -1, true)));
     this.files.forEach((file, fi) => {
-      push({ kind: "file", key: `f:${file.path}`, file, fi }, FILE_ROW);
+      push({ kind: "file", key: `f:${file.path}`, file, fi, size: FILE_ROW });
+      const comments = this.comments.filter((c) => c.path === file.path), draft = fresh?.path === file.path ? fresh : null;
       if (this.collapsed.has(file.path)) return;
       const lines = this.diffs[file.path];
-      if (!lines) return push({ kind: "note", key: `n:${file.path}`, text: "Loading…", fi }, LINE_ROW);
+      if (!lines) return push({ kind: "note", key: `n:${file.path}`, text: "Loading…", fi, size: LINE_ROW });
+      const body = [];
       let old = 0, next = 0, expected = 1;
       lines.forEach((line, li) => {
         const k = `${li}:${file.path}`, match = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@ ?(.*)$/.exec(line);
         if (match) {
           old = +match[1]; next = +match[2];
           const skipped = next - expected, context = match[3];
-          if (skipped > 0 || context) push({ kind: "gap", key: k, text: [skipped > 0 ? `⋯ ${skipped} unchanged line${skipped === 1 ? "" : "s"}` : "⋯", context].filter(Boolean).join("   "), fi }, GAP_ROW);
+          if (skipped > 0 || context) body.push({ kind: "gap", key: k, text: [skipped > 0 ? `⋯ ${skipped} unchanged line${skipped === 1 ? "" : "s"}` : "⋯", context].filter(Boolean).join("   "), fi, size: GAP_ROW });
           return;
         }
-        width = Math.max(width, line.length * 7.5 + 70);
+        width = Math.max(width, line.length * 7.5 + 90);
         const kind = line[0], text = line.slice(1) || " ";
-        if (kind === "-") push({ kind, key: k, number: old++, text, fi }, LINE_ROW);
-        else if (kind === "+") { push({ kind, key: k, number: next++, text, fi }, LINE_ROW); expected = next; }
-        else if (kind === " ") { old++; push({ kind, key: k, number: next++, text, fi }, LINE_ROW); expected = next; }
-        else if (kind !== "\\") push({ kind: "note", key: k, text: line, fi }, LINE_ROW);
+        if (kind === "-") body.push({ kind, key: k, number: old++, text, fi, size: LINE_ROW });
+        else if (kind === "+") { body.push({ kind, key: k, number: next++, text, fi, size: LINE_ROW }); expected = next; }
+        else if (kind === " ") { old++; body.push({ kind, key: k, number: next++, text, fi, size: LINE_ROW }); expected = next; }
+        else if (kind !== "\\") body.push({ kind: "note", key: k, text: line, fi, size: LINE_ROW });
       });
+      const at = (c, r) => isLine(r) && (r.kind === "-") === (c.side === "old") && r.number === c.line;
+      comments.filter((c) => !body.some((r) => at(c, r))).forEach((c) => push(commentRow(c, fi, true)));
+      if (draft && !body.some((r) => at(draft, r))) push(composerRow(fi));
+      for (const r of body) {
+        push(r);
+        comments.filter((c) => at(c, r)).forEach((c) => push(commentRow(c, fi, false)));
+        if (draft && at(draft, r)) push(composerRow(fi));
+      }
     });
+    // A selection stays on the same lines, or goes when they do.
+    if (this.selected) {
+      const from = rows.findIndex((r) => r.key === this.rows[this.selected.from]?.key), to = rows.findIndex((r) => r.key === this.rows[this.selected.to]?.key);
+      this.selected = from >= 0 && to >= 0 ? { fi: rows[from].fi, from, to } : null;
+    }
     let top = 0;
     this.tops = sizes.map((s) => { const at = top; top += s; return at; });
     this.rows = rows; this.sizes = sizes; this.width = width;
@@ -118,10 +166,7 @@ export class Review {
   // The file whose rows are at the top of the list.
   trackCurrent() {
     if (!this.rows.length) return;
-    const y = this.scroll.offset().y + 1;
-    let lo = 0, hi = this.tops.length - 1;
-    while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (this.tops[mid] <= y) lo = mid; else hi = mid - 1; }
-    const file = this.files[this.rows[lo].fi];
+    const file = this.files[this.rows[this.rowAt(0)].fi];
     if (file) this.setCurrent(file.path);
   }
 
@@ -130,13 +175,240 @@ export class Review {
     if (shared(name) !== path) setShared(name, path);
   }
 
-  toggle(path, cx) {
-    if (!this.collapsed.delete(path)) this.collapsed.add(path);
+  // The row at `y` pixels below the top of the list's viewport.
+  rowAt(y) {
+    const at = this.scroll.offset().y + y + 1;
+    let lo = 0, hi = this.tops.length - 1;
+    while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (this.tops[mid] <= at) lo = mid; else hi = mid - 1; }
+    return lo;
+  }
+
+  // Pointer positions are window pixels; rows are laid out in the script's.
+  pointer(e) {
+    if (!e.local_position || !this.rows.length) return null;
+    const zoom = Number(settings().zoom) || 1, y = e.local_position.y / zoom;
+    if (y > this.tops[this.tops.length - 1] + this.sizes[this.sizes.length - 1] - this.scroll.offset().y) return null;
+    return { index: this.rowAt(y), gutter: e.local_position.x / zoom + this.scrollX.offset().x < GUTTER };
+  }
+
+  // A press on the "+" in a line's gutter starts a range; releasing it opens the comment box.
+  press(e, cx) {
+    const at = this.pointer(e);
+    if (at && this.rows[at.index].kind === "composer") return this.pressBox(e, at.index, cx);
+    if (at && this.rows[at.index].kind === "comment") return this.pressCard(e, at.index, cx);
+    this.handle.focus();
+    if (!at || !at.gutter || !isLine(this.rows[at.index]) || this.editing) return;
+    this.selected = { fi: this.rows[at.index].fi, from: at.index, to: at.index };
+    this.dragging = true; this.note = null;
+    cx.notify();
+  }
+
+  move(e, cx) {
+    const at = this.pointer(e), index = at && isLine(this.rows[at.index]) ? at.index : null;
+    if (this.dragging && e.pressed_button === "left") {
+      if (index !== null && this.rows[index].fi === this.selected.fi && index !== this.selected.to) { this.selected.to = index; cx.notify(); }
+      return;
+    }
+    const card = at && this.rows[at.index].kind === "comment" ? at.index : null;
+    if (index !== this.hover || card !== this.hoverCard) { this.hover = index; this.hoverCard = card; cx.notify(); }
+  }
+
+  release(cx) {
+    if (!this.dragging) return;
+    this.dragging = false;
+    this.startComment(cx);
+  }
+
+  // A press on one of the comment box's buttons; the rest of the box belongs to its text field.
+  pressBox(e, index, cx) {
+    const id = this.buttonAt(e, index, BOX.card + BOX.inset, BOX.buttonsTop, BOX.buttonsHeight, this.boxButtons());
+    if (id === "save") this.saveComment(cx);
+    else if (id === "cancel") this.cancelComment(cx);
+    else if (id === "delete") this.deleteComment(cx);
+  }
+
+  pressCard(e, index, cx) {
+    const left = CARD.left + this.cardWidth() - 1 - CARD.inset - (CARD.icon * 2 + 6);
+    const id = this.buttonAt(e, index, left, CARD.top, CARD.icon, CARD_BUTTONS), comment = this.rows[index].comment;
+    if (id === "edit") this.editComment(comment.id, cx);
+    else if (id === "delete") this.removeComment(comment.id, cx);
+  }
+
+  cardWidth() { return Math.max(240, Math.min(CARD.max, this.bodyWidth - 2 * CARD.left)); }
+
+  // Which of a row's buttons, laid out left to right from (left, top) with 6px gaps, is under the press.
+  buttonAt(e, index, left, top, height, buttons) {
+    const zoom = Number(settings().zoom) || 1;
+    let x = e.local_position.x / zoom + this.scrollX.offset().x - left;
+    const y = e.local_position.y / zoom + this.scroll.offset().y - this.tops[index] - top;
+    if (y < 0 || y > height) return null;
+    for (const b of buttons) {
+      if (x >= 0 && x < b.w) return b.id;
+      x -= b.w + 6;
+    }
+    return null;
+  }
+
+  boxButtons() { return BOX_BUTTONS.filter((b) => b.id !== "delete" || this.editing?.id); }
+
+  clickItem(key, cx) {
+    if (key.startsWith("f:")) this.toggle(key.slice(2), cx);
+  }
+
+  key(e, cx) {
+    if (e.key !== "escape") return;
+    if (this.editing) this.cancelComment(cx);
+    else if (this.listOpen) { this.listOpen = false; cx.notify(); }
+    else return;
+    cx.stop_propagation();
+  }
+
+  selectedTarget() {
+    const { from, to } = this.selected, rows = this.rows.slice(Math.min(from, to), Math.max(from, to) + 1).filter(isLine);
+    return target(this.files[this.selected.fi].path, rows);
+  }
+
+  startComment(cx) {
+    if (!this.selected) return;
+    this.editing = { id: null, target: this.selectedTarget() };
+    this.composer.set_value(""); this.composer.focus();
     this.build();
     cx.notify();
   }
 
-  row(row, t) {
+  editComment(id, cx) {
+    const comment = this.comments.find((c) => c.id === id);
+    if (!comment) return;
+    if (this.collapsed.delete(comment.path)) this.build();
+    this.editing = { id, target: comment };
+    this.composer.set_value(comment.body); this.composer.focus();
+    this.build();
+    this.reveal("composer");
+    cx.notify();
+  }
+
+  saveComment(cx) {
+    const body = this.composer.value().trim(), editing = this.editing;
+    if (!editing) return;
+    if (!body) return this.cancelComment(cx);
+    const { path, side, line, ref, quote } = editing.target;
+    this.comments = editing.id ? this.comments.map((c) => c.id === editing.id ? { ...c, body } : c)
+      : [...this.comments, { id: String(Date.now()), path, side, line, ref, quote, body, scope: this.scopeLabel() }];
+    this.finishEditing(cx);
+  }
+
+  deleteComment(cx) {
+    this.comments = this.comments.filter((c) => c.id !== this.editing?.id);
+    this.finishEditing(cx);
+  }
+
+  removeComment(id, cx) {
+    if (this.editing?.id === id) return this.deleteComment(cx);
+    this.comments = this.comments.filter((c) => c.id !== id);
+    saveComments(this.root, this.on, this.comments);
+    if (!this.comments.length) this.listOpen = false;
+    this.build();
+    cx.notify();
+  }
+
+  // Scrolls a comment's card (or the comment box) into the middle of the list.
+  showComment(id, cx) {
+    const comment = this.comments.find((c) => c.id === id);
+    if (comment && this.collapsed.delete(comment.path)) this.build();
+    this.reveal(this.editing?.id === id ? "composer" : `c:${id}`);
+    cx.notify();
+  }
+
+  reveal(key) {
+    const index = this.rows.findIndex((r) => r.key === key);
+    if (index >= 0) this.scroll.scroll_to_item(index, "center");
+  }
+
+  scopeLabel() {
+    const commit = this.commits?.find((c) => c.hash === this.commit);
+    return commit ? commit.short : this.scope === "branch" ? "Branch" : "Uncommitted";
+  }
+
+  cancelComment(cx) {
+    this.editing = null; this.selected = null; this.composer.blur(); this.handle.focus();
+    this.build();
+    cx.notify();
+  }
+
+  finishEditing(cx) {
+    saveComments(this.root, this.on, this.comments);
+    this.editing = null; this.selected = null; this.composer.set_value(""); this.composer.blur(); this.handle.focus();
+    this.build();
+    cx.notify();
+  }
+
+  send(cx) {
+    const text = `Review comments:\n\n${this.comments.map(format).join("\n\n")}\n`;
+    this.note = pasteToAgent(text, cx);
+    if (!this.note) { this.comments = []; this.listOpen = false; saveComments(this.root, this.on, []); this.build(); }
+    cx.notify();
+  }
+
+  toggle(path, cx) {
+    if (!this.collapsed.delete(path)) this.collapsed.add(path);
+    this.selected = null;
+    this.build();
+    cx.notify();
+  }
+
+  composerRow(t) {
+    const { path, ref } = this.editing.target;
+    return div().w_full().h(BOX.row).flex_none().pl(BOX.card).pr(12).pt(4).pb(4)
+      .child(v_flex().w(720).h_full().rounded(8).border_1().border_color(t.accent).bg(t.raised).px(BOX.inset).pt(8).gap(6)
+        .child(div().h(18).truncate().text_size(11).text_color(t.dim).child(`${this.editing.id ? "Edit comment on" : "Comment on"} ${path} ${ref}`))
+        .child(div().h(BOX.text).flex_none().overflow_hidden().rounded(6).border_1().border_color(t.border).bg(t.background).px(8).py(4)
+          .child(Textarea.new(this.composer).text_size(12).text_color(t.foreground)))
+        .child(buttonStrip(this.boxButtons(), BOX.buttonsHeight, "save", t)));
+  }
+
+  commentBar(t) {
+    const n = this.comments.length;
+    return h_flex().flex_none().h(40).px(12).gap(8).items_center().border_t(1).border_color(t.border)
+      .when(n > 0, (e) => e.child(h_flex().id("review-comments").h(26).px(8).gap(6).items_center().rounded(6).cursor_pointer().text_size(13).text_color(t.accent)
+        .when(this.listOpen, (e) => e.bg(t.hover)).hover((s) => s.bg(t.hover))
+        .on_click((_e, cx) => { this.listOpen = !this.listOpen; cx.notify(); })
+        .child(svg("mods/branch-changes/comment.svg").size(14).flex_none().text_color(t.accent))
+        .child(`${n} Comment${n === 1 ? "" : "s"}`)))
+      .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.ansi1).child(this.note ?? ""))
+      .when(n > 0, (e) => e.child(barButton("send", "Send to agent", null, t, (cx) => this.send(cx), true)));
+  }
+
+  // The comments by file, above the comment bar. A click shows one in the diff.
+  commentList(t) {
+    const paths = [...new Set([...this.files.map((f) => f.path), ...this.comments.map((c) => c.path)])].filter((p) => this.comments.some((c) => c.path === p));
+    return div().absolute().left(12).bottom(8).w(380).rounded(12).border_1().border_color(t.border).bg(t.raised).shadow_lg().overflow_hidden()
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .child(v_flex().id("review-comment-list").max_h(420).overflow_y_scrollbar().p(6).gap(2).children(paths.map((path) => {
+        const comments = this.comments.filter((c) => c.path === path), parts = path.split("/"), name = parts.pop();
+        return v_flex().flex_none().gap(2)
+          .child(h_flex().h(32).flex_none().px(8).gap(8).items_center()
+            .child(div().flex_none().font_semibold().text_size(14).child(name))
+            .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(parts.join("/")))
+            .child(div().flex_none().size(20).rounded_full().bg(t.hover).flex().items_center().justify_center().text_size(11).child(String(comments.length))))
+          .children(comments.map((c) => {
+            const hovered = this.hoverItem === c.id;
+            return v_flex().id(`review-item-${c.id}`).flex_none().px(8).py(6).gap(4).rounded(8).cursor_pointer().hover((s) => s.bg(t.hover))
+              .on_hover((on, cx) => { if (on) this.hoverItem = c.id; else if (this.hoverItem === c.id) this.hoverItem = null; cx.notify(); })
+              .on_click((_e, cx) => this.showComment(c.id, cx))
+              .child(h_flex().h(22).gap(8).items_center().text_size(12).text_color(t.dim)
+                .child(div().child(c.ref))
+                .when(Boolean(c.scope), (e) => e.child(div().px(6).rounded(5).border_1().border_color(t.border).text_size(11).font_semibold().child(c.scope)))
+                .child(div().flex_1())
+                .when(hovered, (e) => e
+                  .child(iconButton(`review-edit-${c.id}`, "pencil", t, (cx) => { this.listOpen = false; this.editComment(c.id, cx); }))
+                  .child(iconButton(`review-delete-${c.id}`, "trash", t, (cx) => this.removeComment(c.id, cx)))))
+              .child(div().text_size(13).child(c.body));
+          }));
+      })));
+  }
+
+  row(row, index, t) {
+    const mono = settings().font_family ?? "JetBrains Mono";
     if (row.kind === "file") {
       const { file } = row, parts = file.path.split("/"), name = parts.pop(), open = !this.collapsed.has(file.path);
       return h_flex().id(row.key).w_full().h(FILE_ROW).flex_none().px(10).gap(8).items_center().bg(t.raised).border_t(1).border_b(1).border_color(t.border).cursor_pointer().text_size(13)
@@ -148,16 +420,62 @@ export class Review {
         .when(file.add > 0, (e) => e.child(div().text_size(11).text_color(t.ansi2).child(`+${file.add}`)))
         .when(file.del > 0, (e) => e.child(div().text_size(11).text_color(t.ansi1).child(`−${file.del}`)));
     }
-    const mono = settings().font_family ?? "JetBrains Mono";
+    if (row.kind === "composer") return this.composerRow(t);
+    if (row.kind === "comment") {
+      const c = row.comment, lines = c.body.split("\n").slice(0, COMMENT_LINES), hovered = index === this.hoverCard;
+      return div().w_full().h(row.size).flex_none().pl(CARD.left).py(COMMENT_PAD / 2)
+        .child(v_flex().w(this.cardWidth()).h_full().rounded(8).border_1().border_l(3).border_color(t.accent).bg(t.raised).pl(10).pr(CARD.inset)
+          .child(h_flex().h(COMMENT_HEAD - 4).gap(8).items_center().text_size(11).text_color(t.dim)
+            .child(div().min_w(0).truncate().child(row.fi < 0 ? `${c.path} ${c.ref}` : c.ref))
+            .when(Boolean(c.scope), (e) => e.child(div().px(5).rounded(4).border_1().border_color(t.border).font_semibold().child(c.scope)))
+            .when(row.outdated, (e) => e.child(div().px(5).rounded(4).border_1().border_color(t.border).child("outdated")))
+            .child(div().flex_1())
+            .when(hovered, (e) => e.child(h_flex().gap(6).child(iconFace("pencil", t)).child(iconFace("trash", t)))))
+          .children(lines.map((l) => div().h(COMMENT_LINE).truncate().text_size(12).child(l || " "))));
+    }
     if (row.kind === "gap") return div().font_family(mono).w_full().h(GAP_ROW).flex_none().flex().items_center().px(12).truncate().bg(t.background).text_color(t.dim).text_size(11).child(row.text);
     if (row.kind === "note") return div().w_full().h(LINE_ROW).flex_none().px(12).truncate().text_color(t.dim).child(row.text);
-    const { kind, number, text } = row;
-    return h_flex().w_full().h(LINE_ROW).flex_none().gap(10).border_l(3).font_family(mono).text_size(12)
-      .border_color(kind === "+" ? t.ansi2 : kind === "-" ? t.ansi1 : "#00000000")
-      .when(kind === "+", (e) => e.bg(t.ansi2 + "22")).when(kind === "-", (e) => e.bg(t.ansi1 + "22"))
+    const { kind, number, text } = row, s = this.selected;
+    const picked = s && index >= Math.min(s.from, s.to) && index <= Math.max(s.from, s.to);
+    const plus = index === this.hover && !this.dragging && !this.editing;
+    return h_flex().w_full().h(LINE_ROW).flex_none().border_l(3).font_family(mono).text_size(12)
+      .border_color(picked ? t.accent : kind === "+" ? t.ansi2 : kind === "-" ? t.ansi1 : "#00000000")
+      .when(picked, (e) => e.bg(t.accent + "40"))
+      .when(!picked && kind === "+", (e) => e.bg(t.ansi2 + "22")).when(!picked && kind === "-", (e) => e.bg(t.ansi1 + "22"))
+      .child(div().w(16).flex_none().flex().items_center().justify_center()
+        .when(plus, (e) => e.child(div().size(14).rounded(3).bg(t.accent).text_color(t.background).text_size(11).flex().items_center().justify_center().child("+"))))
       .child(div().w(36).flex_none().text_right().text_color(t.dim).child(String(number)))
+      .child(div().w(10).flex_none())
       .child(div().flex_1().min_w(0).truncate().child(text));
   }
 }
 
+// Fixed-width buttons in a row, drawn without handlers: `buttonAt` finds them by the same widths.
+function buttonStrip(buttons, height, primary, t) {
+  return h_flex().h(height).flex_none().gap(6).items_center().children(buttons.map((b) =>
+    h_flex().w(b.w).h_full().gap(6).justify_center().items_center().rounded(6).text_size(12)
+      .bg(b.id === primary ? t.solid : t.raised).border_1().border_color(t.border).text_color(b.id === primary ? t.solid_foreground : t.foreground)
+      .child(b.label).when(Boolean(b.hint), (e) => e.child(div().text_size(11).text_color(b.id === primary ? t.solid_foreground : t.dim).child(b.hint)))));
+}
+
+// An icon in a list row: no handler, `buttonAt` finds it.
+function iconFace(name, t) {
+  return div().size(CARD.icon).flex_none().flex().items_center().justify_center().rounded(5).bg(t.hover)
+    .child(svg(`mods/branch-changes/${name}.svg`).size(13).text_color(t.foreground));
+}
+
+function iconButton(id, name, t, onClick) {
+  return div().id(id).size(22).flex_none().flex().items_center().justify_center().rounded(5).cursor_pointer().hover((s) => s.bg(t.background))
+    .on_click((_e, cx) => { cx.stop_propagation(); onClick(cx); })
+    .child(svg(`mods/branch-changes/${name}.svg`).size(13).text_color(t.foreground));
+}
+
+function barButton(id, label, hint, t, onClick, primary = false) {
+  return h_flex().id(`review-${id}`).h(26).px(10).gap(6).items_center().rounded(6).cursor_pointer().text_size(12)
+    .bg(primary ? t.solid : t.raised).text_color(primary ? t.solid_foreground : t.foreground).hover((s) => s.bg(primary ? t.solid : t.hover))
+    .on_click((_e, cx) => onClick(cx))
+    .child(label).when(Boolean(hint), (e) => e.child(div().text_size(11).text_color(primary ? t.solid_foreground : t.dim).child(hint)));
+}
+
+const commentSize = (c) => COMMENT_HEAD + COMMENT_LINE * Math.min(COMMENT_LINES, c.body.split("\n").length) + COMMENT_PAD + 4;
 const selection = (view) => `${view.scope}:${view.commit ?? ""}`;
