@@ -4,6 +4,8 @@ import { watchFolder, theme, settings, shared, setShared } from "herdr";
 import { loadChanges, loadDiffs, loadSource, viewKey, currentKey } from "./git.js";
 import { loadComments, saveComments, target, format, pasteToAgent } from "./comments.js";
 
+// The list takes at most 10,000 rows; files past this many stay folded until clicked.
+const MAX_ROWS = 9800;
 const FILE_ROW = 32, GAP_ROW = 30, LINE_ROW = 20, GUTTER = 55;
 // A gap row's buttons, after the gutter: all hidden lines, or 10 more under the hunk above or
 // over the hunk below. Gaps of up to STEP_ALL lines get only the first.
@@ -31,6 +33,8 @@ export class Review {
     // Unchanged lines shown between hunks, by path: the diff they apply to and {top, bottom} per gap.
     // The new side of each file whose gaps were opened, as lines (null: unreadable).
     this.expanded = new Map(); this.sources = new Map();
+    // Files folded only for the row limit (`limited`), and those clicked open anyway, latest first.
+    this.limited = new Set(); this.wanted = [];
     this.scroll = VirtualListScrollHandle.new(); this.scrollX = ScrollHandle.new(); this.handle = cx.focus_handle();
     this.composer = TextareaState.new({ placeholder: "Leave a comment", rows: 4 });
     this.composer.on("submit", (_e, cx) => this.saveComment(cx));
@@ -107,6 +111,7 @@ export class Review {
   // Flattens the files into list rows: a header per file, its hunks with the count of unchanged
   // lines skipped before each one, and each comment under the line it is anchored to. A comment
   // whose line is gone shows under its file's header, or at the top when its file is gone.
+  // Past MAX_ROWS, files stay folded; ones clicked open get their rows first.
   build() {
     const rows = [], sizes = [], paths = new Set(this.files.map((f) => f.path));
     let width = 300;
@@ -115,23 +120,42 @@ export class Review {
     const commentRow = (c, fi, outdated) => editing?.id === c.id ? composerRow(fi) : { kind: "comment", key: `c:${c.id}`, comment: c, fi, outdated, size: commentSize(c) };
     const composerRow = (fi) => ({ kind: "composer", key: "composer", fi, size: BOX.row });
     const fresh = editing && !editing.id ? editing.target : null;
-    this.comments.filter((c) => !paths.has(c.path)).forEach((c) => push(commentRow(c, -1, true)));
-    this.files.forEach((file, fi) => {
-      push({ kind: "file", key: `f:${file.path}`, file, fi, size: FILE_ROW });
-      const comments = this.comments.filter((c) => c.path === file.path), draft = fresh?.path === file.path ? fresh : null;
-      if (this.collapsed.has(file.path)) return;
+    const sections = this.files.map((file, fi) => {
+      if (this.collapsed.has(file.path)) return [];
       const lines = this.diffs[file.path];
-      if (!lines) return push({ kind: "note", key: `n:${file.path}`, text: "Loading…", fi, size: LINE_ROW });
-      const body = this.fileBody(file, fi, lines);
+      if (!lines) return [{ kind: "note", key: `n:${file.path}`, text: "Loading…", fi, size: LINE_ROW }];
+      const comments = this.comments.filter((c) => c.path === file.path), draft = fresh?.path === file.path ? fresh : null;
+      const body = this.fileBody(file, fi, lines), section = [];
       for (const r of body) if (isLine(r)) width = Math.max(width, r.text.length * 7.5 + 90);
       const at = (c, r) => isLine(r) && (r.kind === "-") === (c.side === "old") && r.number === c.line;
-      comments.filter((c) => !body.some((r) => at(c, r))).forEach((c) => push(commentRow(c, fi, true)));
-      if (draft && !body.some((r) => at(draft, r))) push(composerRow(fi));
+      comments.filter((c) => !body.some((r) => at(c, r))).forEach((c) => section.push(commentRow(c, fi, true)));
+      if (draft && !body.some((r) => at(draft, r))) section.push(composerRow(fi));
       for (const r of body) {
-        push(r);
-        comments.filter((c) => at(c, r)).forEach((c) => push(commentRow(c, fi, false)));
-        if (draft && at(draft, r)) push(composerRow(fi));
+        section.push(r);
+        comments.filter((c) => at(c, r)).forEach((c) => section.push(commentRow(c, fi, false)));
+        if (draft && at(draft, r)) section.push(composerRow(fi));
       }
+      return section;
+    });
+    const orphans = this.comments.filter((c) => !paths.has(c.path)).map((c) => commentRow(c, -1, true));
+    let budget = MAX_ROWS - orphans.length - this.files.length;
+    this.wanted = this.wanted.filter((p) => paths.has(p) && !this.collapsed.has(p));
+    const order = [...this.wanted.map((p) => this.files.findIndex((f) => f.path === p)), ...this.files.keys()];
+    const shown = new Set();
+    this.limited = new Set();
+    for (const fi of order) {
+      if (shown.has(fi) || this.limited.has(this.files[fi].path)) continue;
+      const section = sections[fi], wanted = this.wanted.includes(this.files[fi].path);
+      if (section.length <= budget) { shown.add(fi); budget -= section.length; }
+      else if (wanted && budget > 1) {
+        sections[fi] = [...section.slice(0, budget - 1), { kind: "note", key: `n:${this.files[fi].path}`, text: "… too many rows to show the rest; fold other files to see more", fi, size: LINE_ROW }];
+        shown.add(fi); budget = 0;
+      } else this.limited.add(this.files[fi].path);
+    }
+    orphans.forEach(push);
+    this.files.forEach((file, fi) => {
+      push({ kind: "file", key: `f:${file.path}`, file, fi, limited: this.limited.has(file.path), size: FILE_ROW });
+      if (shown.has(fi)) sections[fi].forEach(push);
     });
     // A selection stays on the same lines, or goes when they do.
     if (this.selected) {
@@ -207,7 +231,7 @@ export class Review {
     if (!jump || jump.n === this.jumped || !jump.path) return;
     if (!this.files.some((f) => f.path === jump.path)) { if (!this.loading) this.jumped = jump.n; return; }
     this.jumped = jump.n;
-    if (this.collapsed.delete(jump.path)) this.build();
+    if (this.unfold(jump.path)) this.build();
     const index = this.rows.findIndex((r) => r.kind === "file" && r.file.path === jump.path);
     if (index >= 0) this.scroll.scroll_to_item(index, "top");
   }
@@ -333,7 +357,7 @@ export class Review {
   editComment(id, cx) {
     const comment = this.comments.find((c) => c.id === id);
     if (!comment) return;
-    if (this.collapsed.delete(comment.path)) this.build();
+    if (this.unfold(comment.path)) this.build();
     this.editing = { id, target: comment };
     this.composer.set_value(comment.body); this.composer.focus();
     this.build();
@@ -368,9 +392,16 @@ export class Review {
   // Scrolls a comment's card (or the comment box) into the middle of the list.
   showComment(id, cx) {
     const comment = this.comments.find((c) => c.id === id);
-    if (comment && this.collapsed.delete(comment.path)) this.build();
+    if (comment && this.unfold(comment.path)) this.build();
     this.reveal(this.editing?.id === id ? "composer" : `c:${id}`);
     cx.notify();
+  }
+
+  // Unfolds a file, putting it first for the row limit when that folded it. True if it was folded.
+  unfold(path) {
+    const limited = this.limited.has(path);
+    if (limited) this.wanted = [path, ...this.wanted.filter((p) => p !== path)];
+    return this.collapsed.delete(path) || limited;
   }
 
   reveal(key) {
@@ -404,7 +435,8 @@ export class Review {
   }
 
   toggle(path, cx) {
-    if (!this.collapsed.delete(path)) this.collapsed.add(path);
+    if (this.limited.has(path)) this.wanted = [path, ...this.wanted.filter((p) => p !== path)];
+    else if (!this.collapsed.delete(path)) { this.collapsed.add(path); this.wanted = this.wanted.filter((p) => p !== path); }
     this.selected = null;
     this.build();
     cx.notify();
@@ -464,13 +496,14 @@ export class Review {
   row(row, index, t) {
     const mono = settings().font_family ?? "JetBrains Mono";
     if (row.kind === "file") {
-      const { file } = row, parts = file.path.split("/"), name = parts.pop(), open = !this.collapsed.has(file.path);
+      const { file } = row, parts = file.path.split("/"), name = parts.pop(), open = !this.collapsed.has(file.path) && !row.limited;
       return h_flex().id(row.key).w_full().h(FILE_ROW).flex_none().px(10).gap(8).items_center().bg(t.raised).border_t(1).border_b(1).border_color(t.border).cursor_pointer().text_size(13)
         .child(div().w(12).flex_none().text_color(t.dim).child(open ? "▾" : "▸"))
         .child(div().w(14).flex_none().text_size(11).text_color(file.status === "A" ? t.ansi2 : file.status === "D" ? t.ansi1 : t.blocked).child(file.status))
         .child(div().flex_none().font_semibold().child(name))
         .child(div().min_w(0).truncate().text_size(11).text_color(t.dim).child(parts.join("/")))
         .child(div().flex_1())
+        .when(row.limited, (e) => e.child(div().flex_none().text_size(11).text_color(t.dim).child("Large diff · click to show")))
         .when(file.add > 0, (e) => e.child(div().text_size(11).text_color(t.ansi2).child(`+${file.add}`)))
         .when(file.del > 0, (e) => e.child(div().text_size(11).text_color(t.ansi1).child(`−${file.del}`)));
     }
