@@ -9,7 +9,7 @@ The Changes panel with two scopes:
 - **Uncommitted**: the working tree against `HEAD`, untracked files included, with the commit box. Same as the shipped `changes` mod.
 - **Branch**: everything since the branch forked from the default branch (`origin/HEAD`, else `origin/main`, `origin/master`, `main`, `master`): its commits plus the working tree. The commit list above the files narrows the diff to one commit; **All changes** goes back to the whole branch.
 
-The chosen scope is remembered.
+The chosen scope is remembered. To compare with another branch, click the base in the Branch row (`main vs origin/main`) and pick one; **Auto** goes back to the default branch. The base is kept per repository.
 
 The panel lists the files. Clicking a file (or **Review**) shows the diff in a review pane split to the right of the focused terminal. If the tab already has a review pane, the click scrolls it to that file. The review pane shows every file's diff in one list; click a file header to fold it. The panel highlights the file at the top of the review pane.
 

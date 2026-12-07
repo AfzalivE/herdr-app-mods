@@ -7,10 +7,12 @@ const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 export const FILE_LIMIT = 1000, COMMIT_LIMIT = 200;
 const LINE_LIMIT = 1500, UNTRACKED_LIMIT = 300;
 
-// What the panel and the review pane of one repository share: the panel's scope, commit and
-// last file pick ({path, n}), and the file the review pane shows at its top.
+// What the panel and the review pane of one repository share: the panel's scope, commit, chosen
+// base and last file pick ({path, n}), and the file the review pane shows at its top.
 export const viewKey = (root, on) => `branch-changes.view:${on ?? ""}:${root}`;
 export const currentKey = (root, on) => `branch-changes.current:${on ?? ""}:${root}`;
+// The base a repository's Branch scope compares with, when someone chose one (this mod's storage).
+export const baseKey = (root, on) => `base:${on ?? ""}:${root}`;
 
 export async function repoRoot(cwd, on) {
   const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd, on });
@@ -18,15 +20,16 @@ export async function repoRoot(cwd, on) {
 }
 
 // The files a scope changes: since the fork point for "branch" (its commits and the working
-// tree), against HEAD for "uncommitted", or one branch commit. A commit no longer on the
-// branch falls back to the whole branch.
-export async function loadChanges(root, on, scope, commit) {
+// tree), against HEAD for "uncommitted", or one branch commit. The fork point is from `baseRef`
+// when given, else from the default branch. A commit no longer on the branch falls back to the
+// whole branch.
+export async function loadChanges(root, on, scope, commit, baseRef = null) {
   const git = (args) => exec("git", [...READ, ...args], { cwd: root, on });
   const head = await git(["rev-parse", "--verify", "HEAD"]), hasHead = head.code === 0;
   const branch = hasHead ? (await git(["rev-parse", "--abbrev-ref", "HEAD"])).stdout.trim() : null;
   let base = null, commits = [];
   if (scope === "branch" && hasHead) {
-    base = await findBase(git);
+    base = await findBase(git, baseRef);
     if (base) {
       const log = await git(["log", "--no-color", `--max-count=${COMMIT_LIMIT}`, "--format=%H%x1f%h%x1f%s%x1f%ar%x1e", `${base.commit}..HEAD`]);
       if (log.code !== 0) throw new Error(log.stderr);
@@ -39,7 +42,7 @@ export async function loadChanges(root, on, scope, commit) {
   if (scope !== "branch" || !commits.some((c) => c.hash === commit)) commit = null;
   const result = { branch, base, commits, commit, args: null, files: [], limited: false, error: null };
   if (scope === "branch" && !base) {
-    result.error = hasHead ? "No default branch to compare with (origin/HEAD, main or master)" : "No commits yet";
+    result.error = !hasHead ? "No commits yet" : baseRef ? `Cannot compare with ${baseRef}` : "No default branch to compare with (origin/HEAD, main or master)";
     return result;
   }
   // One git command shape for every scope; `--` and the paths go after it.
@@ -86,10 +89,17 @@ export async function loadDiffs(root, on, args, files) {
   return diffs;
 }
 
-// The branch's fork point from the default branch: origin's HEAD, else main or master.
-async function findBase(git) {
-  const remote = await git(["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"]);
-  const refs = [remote.code === 0 ? remote.stdout.trim() : null, "origin/main", "origin/master", "main", "master"].filter(Boolean);
+// Local and remote branches, most recently committed first, without remotes' HEAD.
+export async function listRefs(root, on) {
+  const r = await exec("git", [...READ, "for-each-ref", "--sort=-committerdate", "--format=%(refname:short)%09%(symref)", "refs/heads", "refs/remotes"], { cwd: root, on });
+  if (r.code !== 0) throw new Error(r.stderr);
+  return r.stdout.split("\n").map((l) => l.split("\t")).filter(([ref, symref]) => ref && !symref).map(([ref]) => ref);
+}
+
+// The branch's fork point from `baseRef`, or from the default branch: origin's HEAD, else main or master.
+async function findBase(git, baseRef) {
+  const remote = baseRef ? null : await git(["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"]);
+  const refs = baseRef ? [baseRef] : [remote.code === 0 ? remote.stdout.trim() : null, "origin/main", "origin/master", "main", "master"].filter(Boolean);
   for (const ref of refs) {
     const base = await git(["merge-base", "HEAD", ref]);
     if (base.code === 0) return { ref, commit: base.stdout.trim() };

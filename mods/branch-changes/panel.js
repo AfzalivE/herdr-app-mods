@@ -1,7 +1,7 @@
 import { div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { spaces, panes, focused, exec, watchFolder, theme, settings, shared, setShared, run } from "herdr";
-import { FILE_LIMIT, COMMIT_LIMIT, repoRoot, loadChanges, viewKey, currentKey } from "./git.js";
+import { FILE_LIMIT, COMMIT_LIMIT, repoRoot, loadChanges, listRefs, viewKey, currentKey, baseKey } from "./git.js";
 
 // The side panel: the scope, the branch's commits and the changed files. A file click shows
 // its diff in the review pane to the right of the terminal, which it opens when the tab has none.
@@ -18,6 +18,10 @@ export class Panel {
     this.input.on("submit", (_e, cx) => this.commitChanges(cx));
     this.input.on("focus", (_e, cx) => { this.typing = true; cx.notify(); });
     this.input.on("blur", (_e, cx) => { this.typing = false; cx.notify(); });
+    this.baseRef = null; this.refs = []; this.picking = false;
+    this.baseFilter = InputState.new({ placeholder: "Filter branches" });
+    this.baseFilter.on("change", (_e, cx) => cx.notify());
+    this.baseFilter.on("submit", (_e, cx) => { const [first] = this.matchingRefs(); if (first) this.pickBase(first, cx); });
     this.refresh(cx);
     cx.timer.every(10000, (cx) => this.refresh(cx));
   }
@@ -28,9 +32,10 @@ export class Panel {
     const branchScope = this.scope === "branch", enabled = Boolean(!branchScope && this.message.trim() && this.root && !this.busy && !this.loading);
     const empty = this.error || (this.loading ? "Loading changes…" : !this.root ? "No folder" : this.commit ? "This commit changes no files" : branchScope ? "No changes on this branch" : "No uncommitted changes");
     const current = this.root ? shared(currentKey(this.root, this.on)) : null;
-    return v_flex().id("branch-changes").size_full().min_h(0).rounded(10).overflow_hidden().bg(t.background).border_1().border_color(t.border).text_color(t.foreground).text_size(13).track_focus(this.handle)
+    return v_flex().id("branch-changes").relative().size_full().min_h(0).rounded(10).overflow_hidden().bg(t.background).border_1().border_color(t.border).text_color(t.foreground).text_size(13).track_focus(this.handle)
       .on_key_down((e, cx) => {
-        if (e.key === "escape" && this.typing) { this.typing = false; this.handle.focus(); cx.stop_propagation(); cx.notify(); }
+        if (e.key === "escape" && this.picking) { this.closePicker(); cx.stop_propagation(); cx.notify(); }
+        else if (e.key === "escape" && this.typing) { this.typing = false; this.handle.focus(); cx.stop_propagation(); cx.notify(); }
       })
       .child(h_flex().h(42).flex_none().px(14).gap(8).items_center().border_b(1).border_color(t.border)
         .child(div().font_semibold().child("Changes"))
@@ -41,8 +46,13 @@ export class Panel {
       .child(h_flex().h(34).flex_none().px(10).gap(4).items_center().border_b(1).border_color(t.border)
         .child(this.scopeButton("uncommitted", "Uncommitted", t)).child(this.scopeButton("branch", "Branch", t))
         .child(div().flex_1().min_w(0))
-        .when(branchScope && Boolean(this.base), (e) => e.child(div().min_w(0).truncate().text_size(11).text_color(t.dim)
-          .child(`${this.branch} vs ${this.base.ref} · ${this.commits.length}${this.commits.length === COMMIT_LIMIT ? "+" : ""} commits`))))
+        .when(branchScope && Boolean(this.root), (e) => e.child(h_flex().min_w(0).gap(4).items_center().text_size(11).text_color(t.dim)
+          .child(div().min_w(0).truncate().child(`${this.branch ?? ""} vs`))
+          .child(h_flex().id("base-picker").flex_none().h(20).px(6).gap(4).items_center().rounded(5).cursor_pointer().text_color(t.foreground)
+            .when(this.picking, (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover))
+            .on_click((_e, cx) => this.togglePicker(cx))
+            .child(this.base?.ref ?? this.baseRef ?? "…").child(div().text_color(t.dim).child("▾")))
+          .when(Boolean(this.base), (e) => e.child(div().flex_none().child(`· ${this.commits.length}${this.commits.length === COMMIT_LIMIT ? "+" : ""} commits`))))))
       .when(branchScope && Boolean(this.base), (e) => e.child(v_flex().id("branch-commits").flex_none().h(Math.min(160, (this.commits.length + 1) * 26 + 12)).overflow_y_scrollbar().p(6).border_b(1).border_color(t.border)
         .child(this.commitRow("commit-all", null, t))
         .children(this.commits.map((c) => this.commitRow(`commit-${c.hash}`, c, t)))))
@@ -58,7 +68,58 @@ export class Panel {
       .when(Boolean(this.note), (e) => e.child(div().px(10).pb(8).text_size(11).text_color(t.ansi1).child(this.note)))
       .when(!branchScope, (e) => e.child(h_flex().flex_none().p(10).gap(8).border_t(1).border_color(t.border)
         .child(div().id("commit-message").flex_1().min_w(0).h(32).px(10).flex().items_center().rounded(8).border_1().border_color(this.typing ? t.accent : t.border).cursor_text().on_mouse_down("left", (_e, cx) => cx.stop_propagation()).child(Input.new(this.input).h_full().text_size(12).text_color(t.foreground)))
-        .child(div().id("commit").h(32).px(14).flex().items_center().rounded(8).bg(enabled ? t.solid : t.raised).text_color(enabled ? t.solid_foreground : t.dim).text_size(12).when(enabled, (e) => e.cursor_pointer()).on_click((_e, cx) => this.commitChanges(cx)).child(this.busy ? "Committing…" : "Commit"))));
+        .child(div().id("commit").h(32).px(14).flex().items_center().rounded(8).bg(enabled ? t.solid : t.raised).text_color(enabled ? t.solid_foreground : t.dim).text_size(12).when(enabled, (e) => e.cursor_pointer()).on_click((_e, cx) => this.commitChanges(cx)).child(this.busy ? "Committing…" : "Commit"))))
+      .when(this.picking && branchScope, (e) => e.child(this.basePicker(t)));
+  }
+
+  // The base list under the Branch row: "Auto" (the default branch), then every branch, filtered.
+  basePicker(t) {
+    const option = (id, label, detail, ref) => h_flex().id(id).h(28).flex_none().px(8).gap(8).items_center().rounded(6).cursor_pointer().hover((s) => s.bg(t.hover))
+      .when(ref === this.baseRef, (e) => e.bg(t.selected))
+      .on_click((_e, cx) => this.pickBase(ref, cx))
+      .child(div().flex_1().min_w(0).truncate().child(label))
+      .when(Boolean(detail), (e) => e.child(div().flex_none().text_size(11).text_color(t.dim).child(detail)));
+    const refs = this.matchingRefs();
+    return div().absolute().top(80).right(10).w(300).rounded(10).border_1().border_color(t.border).bg(t.raised).shadow_lg().overflow_hidden()
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .child(v_flex().p(6).gap(4)
+        .child(div().id("base-filter").h(30).flex_none().px(8).flex().items_center().rounded(6).border_1().border_color(t.border).bg(t.background)
+          .child(Input.new(this.baseFilter).h_full().text_size(12).text_color(t.foreground)))
+        .child(v_flex().id("base-refs").max_h(300).overflow_y_scrollbar().gap(1)
+          .when(!this.baseFilter.value().trim(), (e) => e.child(option("base-auto", "Auto", "origin/HEAD, main, master", null)))
+          .children(refs.slice(0, 200).map((ref) => option(`base-${ref}`, ref, null, ref)))
+          .when(!refs.length && Boolean(this.baseFilter.value().trim()), (e) => e.child(div().px(8).py(6).text_color(t.dim).child("No matching branch")))));
+  }
+
+  matchingRefs() {
+    const words = this.baseFilter.value().trim().toLowerCase().split(/\s+/).filter(Boolean);
+    return this.refs.filter((ref) => ref !== this.branch && words.every((w) => ref.toLowerCase().includes(w)));
+  }
+
+  togglePicker(cx) {
+    if (this.picking) { this.closePicker(); cx.notify(); return; }
+    this.picking = true; this.baseFilter.set_value(""); this.baseFilter.focus();
+    const root = this.root, on = this.on;
+    cx.spawn(async (cx) => {
+      try { const refs = await listRefs(root, on); if (this.root === root) this.refs = refs; }
+      catch (e) { this.note = `Cannot list branches: ${e}`; }
+      cx.notify();
+    });
+    cx.notify();
+  }
+
+  closePicker() { this.picking = false; this.baseFilter.blur(); this.handle.focus(); }
+
+  // A chosen base (null: the default branch) is kept for the repository and starts from all changes.
+  pickBase(ref, cx) {
+    this.closePicker();
+    if (!this.root || ref === this.baseRef) return cx.notify();
+    if (ref) localStorage.setItem(baseKey(this.root, this.on), ref);
+    else localStorage.removeItem(baseKey(this.root, this.on));
+    this.baseRef = ref; this.commit = null; this.files = []; this.commits = []; this.base = null; this.error = null;
+    this.publish(null);
+    this.refresh(cx);
+    cx.notify();
   }
 
   // Shows the file (or the first one) in the tab's review pane, opening one right of the
@@ -73,7 +134,7 @@ export class Panel {
   // Tells the review pane the scope and commit, and the last pick when there is one.
   publish(jump) {
     const name = viewKey(this.root, this.on), last = shared(name);
-    const view = { scope: this.scope, commit: this.commit, jump: jump ?? last?.jump ?? null };
+    const view = { scope: this.scope, commit: this.commit, base: this.baseRef, jump: jump ?? last?.jump ?? null };
     if (JSON.stringify(view) !== JSON.stringify(last)) setShared(name, view);
   }
 
@@ -90,13 +151,14 @@ export class Panel {
     });
   }
 
-  selection() { return `${this.scope}:${this.commit ?? ""}`; }
+  selection() { return `${this.scope}:${this.commit ?? ""}:${this.baseRef ?? ""}`; }
 
   refresh(cx) {
     if (this.loading || this.busy) return;
-    const { cwd, on } = location(), context = key(), selection = this.selection();
+    const { cwd, on } = location(), context = key();
+    let selection = this.selection();
     if (context !== this.context) {
-      this.context = context; this.root = null; this.files = []; this.commits = []; this.base = null; this.branch = null; this.commit = null;
+      this.context = context; this.root = null; this.files = []; this.commits = []; this.base = null; this.branch = null; this.commit = null; this.baseRef = null; this.picking = false;
       this.message = ""; this.input.set_value(""); this.error = null; this.note = null; this.watched = null; this.limited = false;
     }
     if (!cwd) return;
@@ -107,8 +169,11 @@ export class Panel {
         const root = await repoRoot(cwd, on);
         if (stale()) return;
         if (!root) { this.root = null; this.files = []; this.commits = []; this.error = "Not a git repository"; return; }
-        const changes = await loadChanges(root, on, this.scope, this.commit);
+        // A repository's chosen base is read when it is first shown; then pickBase keeps it.
+        const baseRef = root === this.root ? this.baseRef : localStorage.getItem(baseKey(root, on));
+        const changes = await loadChanges(root, on, this.scope, this.commit, baseRef);
         if (stale()) return;
+        this.baseRef = baseRef; selection = this.selection();
         Object.assign(this, { root, on, branch: changes.branch, base: changes.base, commits: changes.commits, commit: changes.commit,
           files: changes.files, limited: changes.limited, error: changes.error });
         this.publish(null);

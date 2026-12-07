@@ -83,7 +83,7 @@ export class Review {
     this.selection = current; this.scope = view.scope; this.loading = true; this.again = false;
     cx.spawn(async (cx) => {
       try {
-        const changes = await loadChanges(this.root, this.on, view.scope, view.commit);
+        const changes = await loadChanges(this.root, this.on, view.scope, view.commit, view.base ?? null);
         const diffs = changes.args ? await loadDiffs(this.root, this.on, changes.args, changes.files) : {};
         if (this.selection !== current) return;
         Object.assign(this, { branch: changes.branch, base: changes.base, commits: changes.commits, commit: changes.commit, files: changes.files, diffs, error: changes.error });
@@ -478,4 +478,4 @@ function barButton(id, label, hint, t, onClick, primary = false) {
 }
 
 const commentSize = (c) => COMMENT_HEAD + COMMENT_LINE * Math.min(COMMENT_LINES, c.body.split("\n").length) + COMMENT_PAD + 4;
-const selection = (view) => `${view.scope}:${view.commit ?? ""}`;
+const selection = (view) => `${view.scope}:${view.commit ?? ""}:${view.base ?? ""}`;
