@@ -6,10 +6,10 @@ import { loadComments, saveComments, target, format, pasteToAgent } from "./comm
 
 // The list takes at most 10,000 rows; files past this many stay folded until clicked.
 const MAX_ROWS = 9800;
-const FILE_ROW = 32, GAP_ROW = 30, LINE_ROW = 20, GUTTER = 55;
+const FILE_ROW = 32, GAP_ROW = 22, LINE_ROW = 20, GUTTER = 55;
 // A gap row's buttons, after the gutter: all hidden lines, or 10 more under the hunk above or
-// over the hunk below. Gaps of up to STEP_ALL lines get only the first.
-const GAP = { left: GUTTER + 10, top: 4, height: 22, step: 10, all: 20 };
+// over the hunk below. Gaps of up to `all` lines get only the first.
+const GAP = { left: GUTTER + 10, top: 3, height: 16, step: 10, all: 20 };
 const COMMENT_HEAD = 26, COMMENT_LINE = 18, COMMENT_PAD = 10, COMMENT_LINES = 12;
 // The comment box is a list row, and rows take no handlers: the list's own press handler finds
 // its buttons by these offsets from the row's top left.
@@ -520,8 +520,9 @@ export class Review {
             .when(hovered, (e) => e.child(h_flex().gap(6).child(iconFace("pencil", t)).child(iconFace("trash", t)))))
           .children(lines.map((l) => div().h(COMMENT_LINE).truncate().text_size(12).child(l || " "))));
     }
-    if (row.kind === "gap") return h_flex().w_full().h(GAP_ROW).flex_none().pl(GAP.left).pt(GAP.top).gap(10).items_start().bg(t.raised).border_t(1).border_b(1).border_color(t.border)
-      .child(buttonStrip(row.buttons, GAP.height, null, t))
+    if (row.kind === "gap") return h_flex().w_full().h(GAP_ROW).flex_none().pl(GAP.left).pt(GAP.top).gap(10).items_start()
+      .child(h_flex().h(GAP.height).flex_none().gap(6).children(row.buttons.map((b) =>
+        div().w(b.w).h_full().flex().items_center().justify_center().rounded(8).border_1().border_color(t.border).text_size(10).text_color(t.dim).child(b.label))))
       .when(Boolean(row.context), (e) => e.child(div().h(GAP.height).flex().items_center().min_w(0).truncate().font_family(mono).text_size(11).text_color(t.dim).child(row.context)));
     if (row.kind === "note") return div().w_full().h(LINE_ROW).flex_none().px(12).truncate().text_color(t.dim).child(row.text);
     const { kind, number, text } = row, s = this.selected;
@@ -568,10 +569,11 @@ function barButton(id, label, hint, t, onClick, primary = false) {
 
 // The buttons of a gap of `hidden` lines (null: not known until the file is read).
 function gapButtons(hidden, between) {
-  if (hidden === null) return [{ id: "down", label: `+${GAP.step} more lines`, w: 124 }];
-  const all = { id: "all", label: `+${hidden} more line${hidden === 1 ? "" : "s"}`, w: Math.max(110, 50 + String(hidden).length * 8 + 70) };
+  const button = (id, label) => ({ id, label, w: Math.round(label.length * 5.8 + 14) });
+  if (hidden === null) return [button("down", `+${GAP.step} more lines`)];
+  const all = button("all", `+${hidden} more line${hidden === 1 ? "" : "s"}`);
   if (hidden <= GAP.all) return [all];
-  return [all, { id: "down", label: `+${GAP.step} ↓`, w: 60 }, ...(between ? [{ id: "up", label: `+${GAP.step} ↑`, w: 60 }] : [])];
+  return [all, button("down", `+${GAP.step} ↓`), ...(between ? [button("up", `+${GAP.step} ↑`)] : [])];
 }
 
 const commentSize = (c) => COMMENT_HEAD + COMMENT_LINE * Math.min(COMMENT_LINES, c.body.split("\n").length) + COMMENT_PAD + 4;
