@@ -62,12 +62,17 @@ export class Review {
       .child(div().id("review-body").flex_1().min_h(0).relative()
         .on_mouse_down("left", (e, cx) => this.press(e, cx))
         .on_mouse_move((e, cx) => this.move(e, cx))
+        .on_mouse_up("left", (e, cx) => this.lift(e, cx))
         .on_window_mouse_up("left", (_e, cx) => this.release(cx))
         .on_size_change((size, cx) => {
           const width = size.width / (Number(settings().zoom) || 1);
           if (Math.abs(width - this.bodyWidth) > 1) { this.bodyWidth = width; cx.notify(); }
         })
-        .on_hover((hovered, cx) => { if (!hovered && (this.hover !== null || this.hoverCard !== null)) { this.hover = null; this.hoverCard = null; cx.notify(); } })
+        .on_hover((hovered, cx) => {
+          if (hovered || (this.hover === null && this.hoverCard === null && !this.hoverButton)) return;
+          this.hover = null; this.hoverCard = null; this.hoverButton = null;
+          cx.notify();
+        })
         .child(div().id("review-diff-x").size_full().overflow_x_scrollbar().track_scroll(this.scrollX)
           .child(div().w_full().min_w(this.width).h_full().child(v_virtual_list("review-diff", this.rows.length, this.sizes, (i) => this.rows[i].key,
             (range) => this.rows.slice(range.start, range.end).map((row, k) => this.row(row, range.start + k, t))).track_scroll(this.scroll)
@@ -266,15 +271,13 @@ export class Review {
   }
 
   // A press on the "+" in a line's gutter starts a range; releasing it opens the comment box.
+  // A press on a row's button only marks it; the button acts when released over it (`lift`).
   press(e, cx) {
-    const at = this.pointer(e);
-    if (at && this.rows[at.index].kind === "composer") return this.pressBox(e, at.index, cx);
-    if (at && this.rows[at.index].kind === "gap") {
-      const row = this.rows[at.index], id = this.buttonAt(e, at.index, GAP.left, GAP.top, GAP.height, row.buttons);
-      if (id) this.expand(row, id, cx);
+    const at = this.pointer(e), kind = at && this.rows[at.index].kind;
+    if (kind === "composer" || kind === "gap" || kind === "comment") {
+      this.pressed = this.rowButton(e, at.index);
       return;
     }
-    if (at && this.rows[at.index].kind === "comment") return this.pressCard(e, at.index, cx);
     this.handle.focus();
     if (!at || !at.gutter || !isLine(this.rows[at.index]) || this.editing) return;
     this.selected = { fi: this.rows[at.index].fi, from: at.index, to: at.index };
@@ -289,7 +292,11 @@ export class Review {
       return;
     }
     const card = at && this.rows[at.index].kind === "comment" ? at.index : null;
-    if (index !== this.hover || card !== this.hoverCard) { this.hover = index; this.hoverCard = card; cx.notify(); }
+    const under = at && this.rowButton(e, at.index), button = under ? `${under.key}/${under.id}` : null;
+    if (index !== this.hover || card !== this.hoverCard || button !== this.hoverButton) {
+      this.hover = index; this.hoverCard = card; this.hoverButton = button;
+      cx.notify();
+    }
   }
 
   release(cx) {
@@ -298,19 +305,39 @@ export class Review {
     this.startComment(cx);
   }
 
-  // A press on one of the comment box's buttons; the rest of the box belongs to its text field.
-  pressBox(e, index, cx) {
-    const id = this.buttonAt(e, index, BOX.card + BOX.inset, BOX.buttonsTop, BOX.buttonsHeight, this.boxButtons());
-    if (id === "save") this.saveComment(cx);
-    else if (id === "cancel") this.cancelComment(cx);
-    else if (id === "delete") this.deleteComment(cx);
+  lift(e, cx) {
+    const pressed = this.pressed, at = this.pointer(e);
+    this.pressed = null;
+    if (!pressed || !at) return;
+    const button = this.rowButton(e, at.index);
+    if (button?.key === pressed.key && button.id === pressed.id) button.act(cx);
   }
 
-  pressCard(e, index, cx) {
-    const left = CARD.left + this.cardWidth() - 1 - CARD.inset - (CARD.icon * 2 + 6);
-    const id = this.buttonAt(e, index, left, CARD.top, CARD.icon, CARD_BUTTONS), comment = this.rows[index].comment;
-    if (id === "edit") this.editComment(comment.id, cx);
-    else if (id === "delete") this.removeComment(comment.id, cx);
+  // The button under the pointer in a row that has them, with what it does: the comment box's
+  // (the rest of the box belongs to its text field), a comment card's icons, or a gap's.
+  // Which of a row's buttons the pointer is on, for its hover look.
+  hovered(key) {
+    const [rowKey, id] = this.hoverButton?.split(/\/(?=[^/]*$)/) ?? [];
+    return rowKey === key ? id : null;
+  }
+
+  rowButton(e, index) {
+    const row = this.rows[index];
+    const found = (id, act) => id ? { key: row.key, id, act } : null;
+    if (row.kind === "composer") {
+      const id = this.buttonAt(e, index, BOX.card + BOX.inset, BOX.buttonsTop, BOX.buttonsHeight, this.boxButtons());
+      return found(id, (cx) => id === "save" ? this.saveComment(cx) : id === "cancel" ? this.cancelComment(cx) : this.deleteComment(cx));
+    }
+    if (row.kind === "comment") {
+      const left = CARD.left + this.cardWidth() - 1 - CARD.inset - (CARD.icon * 2 + 6), comment = row.comment;
+      const id = this.buttonAt(e, index, left, CARD.top, CARD.icon, CARD_BUTTONS);
+      return found(id, (cx) => id === "edit" ? this.editComment(comment.id, cx) : this.removeComment(comment.id, cx));
+    }
+    if (row.kind === "gap") {
+      const id = this.buttonAt(e, index, GAP.left, GAP.top, GAP.height, row.buttons);
+      return found(id, (cx) => this.expand(row, id, cx));
+    }
+    return null;
   }
 
   cardWidth() { return Math.max(240, Math.min(CARD.max, this.bodyWidth - 2 * CARD.left)); }
@@ -450,13 +477,13 @@ export class Review {
         .child(div().h(18).truncate().text_size(11).text_color(t.dim).child(`${this.editing.id ? "Edit comment on" : "Comment on"} ${path} ${ref}`))
         .child(div().h(BOX.text).flex_none().overflow_hidden().rounded(6).border_1().border_color(t.border).bg(t.background).px(8).py(4)
           .child(Textarea.new(this.composer).text_size(12).text_color(t.foreground)))
-        .child(buttonStrip(this.boxButtons(), BOX.buttonsHeight, "save", t)));
+        .child(buttonStrip(this.boxButtons(), BOX.buttonsHeight, "save", this.hovered("composer"), t)));
   }
 
   commentBar(t) {
     const n = this.comments.length;
     return h_flex().flex_none().h(40).px(12).gap(8).items_center().border_t(1).border_color(t.border)
-      .when(n > 0, (e) => e.child(h_flex().id("review-comments").h(26).px(8).gap(6).items_center().rounded(6).cursor_pointer().text_size(13).text_color(t.accent)
+      .when(n > 0, (e) => e.child(h_flex().id("review-comments").h(26).px(8).gap(6).items_center().rounded_full().cursor_pointer().text_size(13).text_color(t.accent)
         .when(this.listOpen, (e) => e.bg(t.hover)).hover((s) => s.bg(t.hover))
         .on_click((_e, cx) => {
           if (!this.listOpen && justDismissed(this, "comments")) return;
@@ -523,12 +550,16 @@ export class Review {
             .when(Boolean(c.scope), (e) => e.child(div().px(5).rounded(4).border_1().border_color(t.border).font_semibold().child(c.scope)))
             .when(row.outdated, (e) => e.child(div().px(5).rounded(4).border_1().border_color(t.border).child("outdated")))
             .child(div().flex_1())
-            .when(hovered, (e) => e.child(h_flex().gap(6).child(iconFace("pencil", t)).child(iconFace("trash", t)))))
+            .when(hovered, (e) => e.child(h_flex().gap(6)
+              .child(iconFace("pencil", this.hovered(row.key) === "edit", t)).child(iconFace("trash", this.hovered(row.key) === "delete", t)))))
           .children(lines.map((l) => div().h(COMMENT_LINE).truncate().text_size(12).child(l || " "))));
     }
     if (row.kind === "gap") return h_flex().w_full().h(GAP_ROW).flex_none().pl(GAP.left).pt(GAP.top).gap(10).items_start()
-      .child(h_flex().h(GAP.height).flex_none().gap(6).children(row.buttons.map((b) =>
-        div().w(b.w).h_full().flex().items_center().justify_center().rounded(8).border_1().border_color(t.border).text_size(10).text_color(t.dim).child(b.label))))
+      .child(h_flex().h(GAP.height).flex_none().gap(6).children(row.buttons.map((b) => {
+        const hovered = this.hoverButton === `${row.key}/${b.id}`;
+        return div().w(b.w).h_full().flex().items_center().justify_center().rounded_full().border_1().cursor_pointer().text_size(10)
+          .border_color(hovered ? t.accent : t.border).bg(hovered ? t.hover : "#00000000").text_color(hovered ? t.foreground : t.dim).child(b.label);
+      })))
       .when(Boolean(row.context), (e) => e.child(div().h(GAP.height).flex().items_center().min_w(0).truncate().font_family(mono).text_size(11).text_color(t.dim).child(row.context)));
     if (row.kind === "note") return div().w_full().h(LINE_ROW).flex_none().px(12).truncate().text_color(t.dim).child(row.text);
     const { kind, number, text } = row, s = this.selected;
@@ -547,28 +578,31 @@ export class Review {
 }
 
 // Fixed-width buttons in a row, drawn without handlers: `buttonAt` finds them by the same widths.
-function buttonStrip(buttons, height, primary, t) {
-  return h_flex().h(height).flex_none().gap(6).items_center().children(buttons.map((b) =>
-    h_flex().w(b.w).h_full().gap(6).justify_center().items_center().rounded(6).text_size(12)
-      .bg(b.id === primary ? t.solid : t.raised).border_1().border_color(t.border).text_color(b.id === primary ? t.solid_foreground : t.foreground)
-      .child(b.label).when(Boolean(b.hint), (e) => e.child(div().text_size(11).text_color(b.id === primary ? t.solid_foreground : t.dim).child(b.hint)))));
+function buttonStrip(buttons, height, primary, hovered, t) {
+  return h_flex().h(height).flex_none().gap(6).items_center().children(buttons.map((b) => {
+    const main = b.id === primary, over = b.id === hovered;
+    return h_flex().w(b.w).h_full().gap(6).justify_center().items_center().rounded_full().cursor_pointer().text_size(12)
+      .bg(main ? t.solid : over ? t.hover : t.raised).when(main && over, (e) => e.opacity(0.85))
+      .border_1().border_color(over && !main ? t.accent : t.border).text_color(main ? t.solid_foreground : t.foreground)
+      .child(b.label).when(Boolean(b.hint), (e) => e.child(div().text_size(11).text_color(main ? t.solid_foreground : t.dim).child(b.hint)));
+  }));
 }
 
 // An icon in a list row: no handler, `buttonAt` finds it.
-function iconFace(name, t) {
-  return div().size(CARD.icon).flex_none().flex().items_center().justify_center().rounded(5).bg(t.hover)
-    .child(svg(`mods/branch-changes/${name}.svg`).size(13).text_color(t.foreground));
+function iconFace(name, over, t) {
+  return div().size(CARD.icon).flex_none().flex().items_center().justify_center().rounded(5).cursor_pointer().bg(over ? t.selected : t.hover)
+    .child(svg(`mods/branch-changes/${name}.svg`).size(13).text_color(over ? t.accent : t.foreground));
 }
 
 function iconButton(id, name, t, onClick) {
-  return div().id(id).size(22).flex_none().flex().items_center().justify_center().rounded(5).cursor_pointer().hover((s) => s.bg(t.background))
+  return div().id(id).size(22).flex_none().flex().items_center().justify_center().rounded_full().cursor_pointer().hover((s) => s.bg(t.background))
     .on_click((_e, cx) => { cx.stop_propagation(); onClick(cx); })
     .child(svg(`mods/branch-changes/${name}.svg`).size(13).text_color(t.foreground));
 }
 
 function barButton(id, label, hint, t, onClick, primary = false) {
-  return h_flex().id(`review-${id}`).h(26).px(10).gap(6).items_center().rounded(6).cursor_pointer().text_size(12)
-    .bg(primary ? t.solid : t.raised).text_color(primary ? t.solid_foreground : t.foreground).hover((s) => s.bg(primary ? t.solid : t.hover))
+  return h_flex().id(`review-${id}`).h(26).px(10).gap(6).items_center().rounded_full().cursor_pointer().text_size(12)
+    .bg(primary ? t.solid : t.raised).text_color(primary ? t.solid_foreground : t.foreground).hover((s) => primary ? s.opacity(0.85) : s.bg(t.hover))
     .on_click((_e, cx) => onClick(cx))
     .child(label).when(Boolean(hint), (e) => e.child(div().text_size(11).text_color(primary ? t.solid_foreground : t.dim).child(hint)));
 }
