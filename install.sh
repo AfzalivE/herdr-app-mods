@@ -1,6 +1,7 @@
 #!/bin/sh
-# Links the mods into the Herdr app and switches to a clone of the `main` layout
-# whose Changes panel shows `branch-changes` instead of the shipped `changes` mod.
+# Links the mods into the Herdr app and switches to a clone of the `main` layout whose Changes
+# panel shows `branch-changes` instead of the shipped `changes` mod, with `branch-prs` beside the
+# top bar's Changes button.
 set -eu
 
 repo=$(cd "$(dirname "$0")" && pwd)
@@ -8,8 +9,11 @@ app_home="${HERDR_APP_HOME:-$HOME/.config/herdr-app}"
 herdr_app=$(command -v herdr-app || echo /Applications/Herdr.app/Contents/MacOS/Herdr)
 layout=main-branch-changes
 
-"$herdr_app" check "$repo/mods/branch-changes"
-ln -sfn "$repo/mods/branch-changes" "$app_home/mods/branch-changes"
+for mod in "$repo"/mods/*/; do
+  mod=${mod%/}
+  "$herdr_app" check "$mod"
+  ln -sfn "$mod" "$app_home/mods/$(basename "$mod")"
+done
 
 if [ ! -f "$app_home/layouts/$layout.json" ]; then
   "$herdr_app" do layout.clone "{\"name\":\"main\",\"as\":\"$layout\"}"
@@ -22,14 +26,32 @@ path = sys.argv[1]
 with open(path) as f:
     layout = json.load(f)
 
-def walk(node):
-    if node.get("id") == "changes":
-        node["content"] = {"mod": "branch-changes"}
-        return True
-    return any(walk(child) for child in node.get("children", []))
+def find(node, id, parent=None):
+    if node.get("id") == id:
+        return node, parent
+    for child in node.get("children", []):
+        found = find(child, id, node)
+        if found:
+            return found
+    return None
 
-if not walk(layout):
-    sys.exit(f"{path}: no block with id 'changes'")
+def need(id):
+    found = find(layout, id)
+    if not found:
+        sys.exit(f"{path}: no block with id '{id}'")
+    return found
+
+need("changes")[0]["content"] = {"mod": "branch-changes"}
+
+# The top bar becomes a row: the shipped tab bar, then the PRs button at its right end.
+tabs, bar = need("tabs")
+if bar.get("id") != "top-bar":
+    row = {"id": "top-bar", "type": "row", "size": tabs.pop("size", {"px": 42}), "children": [tabs]}
+    bar["children"][bar["children"].index(tabs)] = row
+    bar = row
+if not find(bar, "prs"):
+    bar["children"].append({"id": "prs", "type": "block", "content": {"mod": "branch-prs"}, "size": {"px": 84}, "window_drag": True})
+
 with open(path, "w") as f:
     json.dump(layout, f, indent=2)
     f.write("\n")
