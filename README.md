@@ -11,6 +11,8 @@ The Changes panel with two scopes:
 
 The chosen scope is remembered. To compare with another branch, click the base in the Branch row (`main vs origin/main`) and pick one; **Auto** goes back to the default branch. The base is kept per repository.
 
+**PRs N** in the panel header lists the pull requests of the branch's stack, from `gh`: the PRs of the branches it is based on, down to the default branch, its own, and the PRs based on it. Click one to open it in the browser.
+
 The panel lists the files. Clicking a file (or **Review**) shows the diff in a review pane split to the right of the focused terminal. If the tab already has a review pane, the click scrolls it to that file. The review pane shows every file's diff in one list; click a file header to fold it. Between hunks, **+N more lines** shows the unchanged lines; for longer gaps, **+10 ↓** and **+10 ↑** show 10 more under the hunk above or over the hunk below. A row after the last hunk opens the rest of the file. The panel highlights the file at the top of the review pane.
 
 In the review pane, click the **+** on a line number, or drag from it over a range, to open a comment box under the lines. Comments show under their last line and are kept until you send them; hover one for its edit and delete buttons. **N Comments** at the bottom lists them by file: click one to scroll to it, or hover it to edit or delete it. **Send to agent** pastes them into the agent of the review pane's tab (else its first terminal) without pressing Enter. It uses the clipboard and puts its old text back after a second.

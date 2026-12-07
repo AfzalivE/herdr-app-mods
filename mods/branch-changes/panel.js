@@ -1,6 +1,7 @@
-import { div } from "gpui-kit";
+import { div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { spaces, panes, focused, exec, watchFolder, theme, settings, shared, setShared, run } from "herdr";
+import { loadStack } from "./prs.js";
 import { FILE_LIMIT, COMMIT_LIMIT, repoRoot, loadChanges, listRefs, viewKey, currentKey, baseKey } from "./git.js";
 
 // The side panel: the scope, the branch's commits and the changed files. A file click shows
@@ -22,8 +23,11 @@ export class Panel {
     this.baseFilter = InputState.new({ placeholder: "Filter branches" });
     this.baseFilter.on("change", (_e, cx) => cx.notify());
     this.baseFilter.on("submit", (_e, cx) => { const [first] = this.matchingRefs(); if (first) this.pickBase(first, cx); });
+    // The branch's PR stack: {for: "root:branch", list} or {for, error}; refreshed every few minutes.
+    this.pulls = null; this.showPulls = false;
     this.refresh(cx);
     cx.timer.every(10000, (cx) => this.refresh(cx));
+    cx.timer.every(180000, (cx) => this.loadPulls(cx, true));
   }
 
   render(cx) {
@@ -34,13 +38,19 @@ export class Panel {
     const current = this.root ? shared(currentKey(this.root, this.on)) : null;
     return v_flex().id("branch-changes").relative().size_full().min_h(0).rounded(10).overflow_hidden().bg(t.background).border_1().border_color(t.border).text_color(t.foreground).text_size(13).track_focus(this.handle)
       .on_key_down((e, cx) => {
-        if (e.key === "escape" && this.picking) { this.closePicker(); cx.stop_propagation(); cx.notify(); }
+        if (e.key === "escape" && this.showPulls) { this.showPulls = false; cx.stop_propagation(); cx.notify(); }
+        else if (e.key === "escape" && this.picking) { this.closePicker(); cx.stop_propagation(); cx.notify(); }
         else if (e.key === "escape" && this.typing) { this.typing = false; this.handle.focus(); cx.stop_propagation(); cx.notify(); }
       })
       .child(h_flex().h(42).flex_none().px(14).gap(8).items_center().border_b(1).border_color(t.border)
         .child(div().font_semibold().child("Changes"))
         .child(div().px(5).py(1).rounded(4).border_1().border_color(t.border).text_size(10).text_color(t.muted).child(`${this.files.length} files`))
         .child(div().flex_1()).child(div().text_size(11).text_color(t.ansi2).child(`+${add}`)).child(div().text_size(11).text_color(t.ansi1).child(`−${del}`))
+        .when(Boolean(this.pulls?.list?.length || this.pulls?.error), (e) => e.child(h_flex().id("open-pulls").h(22).px(6).gap(4).items_center().rounded(5).text_size(11).cursor_pointer()
+          .text_color(this.showPulls ? t.foreground : t.muted).when(this.showPulls, (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .on_click((_e, cx) => { this.showPulls = !this.showPulls; if (this.showPulls) this.loadPulls(cx, true); cx.notify(); })
+          .child(svg("mods/branch-changes/pull-request.svg").size(12).flex_none())
+          .child(this.pulls?.error ? "PRs" : `PRs ${this.pulls.list.length}`)))
         .when(this.files.length > 0, (e) => e.child(div().id("open-review").h(22).px(8).flex().items_center().rounded(5).text_size(11).cursor_pointer()
           .text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click(() => this.review(null)).child("Review"))))
       .child(h_flex().h(34).flex_none().px(10).gap(4).items_center().border_b(1).border_color(t.border)
@@ -69,7 +79,47 @@ export class Panel {
       .when(!branchScope, (e) => e.child(h_flex().flex_none().p(10).gap(8).border_t(1).border_color(t.border)
         .child(div().id("commit-message").flex_1().min_w(0).h(32).px(10).flex().items_center().rounded(8).border_1().border_color(this.typing ? t.accent : t.border).cursor_text().on_mouse_down("left", (_e, cx) => cx.stop_propagation()).child(Input.new(this.input).h_full().text_size(12).text_color(t.foreground)))
         .child(div().id("commit").h(32).px(14).flex().items_center().rounded(8).bg(enabled ? t.solid : t.raised).text_color(enabled ? t.solid_foreground : t.dim).text_size(12).when(enabled, (e) => e.cursor_pointer()).on_click((_e, cx) => this.commitChanges(cx)).child(this.busy ? "Committing…" : "Commit"))))
-      .when(this.picking && branchScope, (e) => e.child(this.basePicker(t)));
+      .when(this.picking && branchScope, (e) => e.child(this.basePicker(t)))
+      .when(this.showPulls && Boolean(this.pulls), (e) => e.child(this.pullList(t)));
+  }
+
+  // The stack's PRs under the header; a click opens one in the browser.
+  pullList(t) {
+    const list = this.pulls.list ?? [], tone = (pr) => pr.state === "MERGED" ? t.ansi5 : pr.state === "CLOSED" ? t.ansi1 : pr.isDraft ? t.dim : t.ansi2;
+    return div().absolute().top(46).right(10).w(380).rounded(10).border_1().border_color(t.border).bg(t.raised).shadow_lg().overflow_hidden()
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .child(v_flex().p(6).gap(1)
+        .child(h_flex().h(28).flex_none().px(8).gap(8).items_center()
+          .child(div().text_size(12).text_color(t.muted).child("Pull Requests"))
+          .child(div().px(6).rounded(8).bg(t.hover).text_size(11).text_color(t.muted).child(String(list.length))))
+        .when(Boolean(this.pulls.error), (e) => e.child(div().px(8).py(6).text_size(12).text_color(t.ansi1).child(this.pulls.error)))
+        .when(!this.pulls.error && !list.length, (e) => e.child(div().px(8).py(6).text_size(12).text_color(t.dim).child("No pull requests for this branch")))
+        .child(v_flex().id("pull-list").max_h(360).overflow_y_scrollbar().gap(1).children(list.map((pr) =>
+          h_flex().id(`pull-${pr.number}`).h(30).flex_none().px(8).gap(8).items_center().rounded(6).cursor_pointer()
+            .when(pr.current, (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover))
+            .on_click((_e, cx) => { this.showPulls = false; cx.open_url(pr.url); cx.notify(); })
+            .child(svg("mods/branch-changes/pull-request.svg").size(14).flex_none().text_color(tone(pr)))
+            .child(div().flex_none().font_semibold().child(`#${pr.number}`))
+            .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(pr.title))))));
+  }
+
+  // Loads the PR stack when the repository or branch changed, or every time when `force`.
+  loadPulls(cx, force = false) {
+    if (!this.root || !this.branch || this.branch === "HEAD" || this.loadingPulls) return;
+    const root = this.root, on = this.on, branch = this.branch, id = `${on ?? ""}:${root}:${branch}`;
+    if (!force && this.pulls?.for === id) return;
+    if (this.pulls?.for !== id) this.pulls = null;
+    this.loadingPulls = true;
+    cx.spawn(async (cx) => {
+      try { this.pulls = { for: id, list: await loadStack(root, on, branch) }; }
+      catch (e) { this.pulls = { for: id, error: String(e.message ?? e).split("\n")[0] }; }
+      finally {
+        this.loadingPulls = false;
+        // The branch moved on while gh ran: load the new one's.
+        if (`${this.on ?? ""}:${this.root}:${this.branch}` !== id) { this.pulls = null; this.loadPulls(cx); }
+        cx.notify();
+      }
+    });
   }
 
   // The base list under the Branch row: "Auto" (the default branch), then every branch, filtered.
@@ -158,7 +208,7 @@ export class Panel {
     const { cwd, on } = location(), context = key();
     let selection = this.selection();
     if (context !== this.context) {
-      this.context = context; this.root = null; this.files = []; this.commits = []; this.base = null; this.branch = null; this.commit = null; this.baseRef = null; this.picking = false;
+      this.context = context; this.root = null; this.files = []; this.commits = []; this.base = null; this.branch = null; this.commit = null; this.baseRef = null; this.picking = false; this.showPulls = false; this.pulls = null;
       this.message = ""; this.input.set_value(""); this.error = null; this.note = null; this.watched = null; this.limited = false;
     }
     if (!cwd) return;
@@ -178,6 +228,7 @@ export class Panel {
           files: changes.files, limited: changes.limited, error: changes.error });
         this.publish(null);
         this.watch(root, cx);
+        this.loadPulls(cx);
       } catch (e) { if (key() === context) this.error = String(e); }
       finally {
         this.loading = false;
