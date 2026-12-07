@@ -570,7 +570,7 @@ export class Review {
       .when(picked, (e) => e.bg(t.accent + "40"))
       .when(!picked && kind === "+", (e) => e.bg(t.ansi2 + "22")).when(!picked && kind === "-", (e) => e.bg(t.ansi1 + "22"))
       .child(div().w(16).flex_none().flex().items_center().justify_center()
-        .when(plus, (e) => e.child(div().size(14).rounded(3).bg(t.accent).text_color(t.background).text_size(11).flex().items_center().justify_center().child("+"))))
+        .when(plus, (e) => e.child(div().size(14).rounded(3).bg(t.accent).text_color("#ffffff").text_size(11).flex().items_center().justify_center().child("+"))))
       .child(div().w(36).flex_none().text_right().text_color(t.dim).child(String(number)))
       .child(div().w(10).flex_none())
       .child(div().flex_1().min_w(0).truncate().child(text));
