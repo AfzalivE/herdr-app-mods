@@ -78,7 +78,7 @@ export class Review {
             (range) => this.rows.slice(range.start, range.end).map((row, k) => this.row(row, range.start + k, t))).track_scroll(this.scroll)
             .on_item_click((key, cx) => this.clickItem(key, cx)).size_full())))
         .child(Scrollbar.vertical("review-diff").viewport_from_layout().absolute().inset_0())
-        .when(!this.files.length, (e) => e.child(div().absolute().top(8).px(12).text_color(t.dim).child(empty)))
+        .when(!this.rows.length, (e) => e.child(div().absolute().top(8).px(12).text_color(t.dim).child(empty)))
         .when(this.listOpen && this.comments.length > 0, (e) => e.child(this.commentList(t))))
       .when(this.comments.length > 0 || Boolean(this.note), (e) => e.child(this.commentBar(t)));
   }
@@ -103,10 +103,10 @@ export class Review {
         const diffs = changes.args ? await loadDiffs(this.root, this.on, changes.args, changes.files) : {};
         if (this.selection !== current) return;
         Object.assign(this, { branch: changes.branch, base: changes.base, commits: changes.commits, commit: changes.commit, files: changes.files, diffs, error: changes.error });
-        this.build();
       } catch (e) { if (this.selection === current) this.error = String(e); }
       finally {
         this.loading = false;
+        if (this.selection === current) this.build();
         if (this.again || selection(this.view()) !== this.selection) this.refresh(cx);
         cx.notify();
       }
@@ -158,6 +158,8 @@ export class Review {
         shown.add(fi); budget = 0;
       } else this.limited.add(this.files[fi].path);
     }
+    if (orphans.length && !this.files.length) push({ kind: "note", key: "n:orphans", fi: -1, size: LINE_ROW,
+      text: this.error ?? (this.loading ? "Loading changes…" : "No changes. These comments are on files that no longer change.") });
     orphans.forEach(push);
     this.files.forEach((file, fi) => {
       push({ kind: "file", key: `f:${file.path}`, file, fi, limited: this.limited.has(file.path), size: FILE_ROW });
