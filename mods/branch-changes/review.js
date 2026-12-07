@@ -3,6 +3,7 @@ import { v_flex, h_flex, Scrollbar, v_virtual_list, VirtualListScrollHandle, Scr
 import { watchFolder, theme, settings, shared, setShared } from "herdr";
 import { loadChanges, loadDiffs, loadSource, viewKey, currentKey } from "./git.js";
 import { loadComments, saveComments, target, format, pasteToAgent } from "./comments.js";
+import { dismissed, justDismissed } from "./popup.js";
 
 // The list takes at most 10,000 rows; files past this many stay folded until clicked.
 const MAX_ROWS = 9800;
@@ -457,7 +458,11 @@ export class Review {
     return h_flex().flex_none().h(40).px(12).gap(8).items_center().border_t(1).border_color(t.border)
       .when(n > 0, (e) => e.child(h_flex().id("review-comments").h(26).px(8).gap(6).items_center().rounded(6).cursor_pointer().text_size(13).text_color(t.accent)
         .when(this.listOpen, (e) => e.bg(t.hover)).hover((s) => s.bg(t.hover))
-        .on_click((_e, cx) => { this.listOpen = !this.listOpen; cx.notify(); })
+        .on_click((_e, cx) => {
+          if (!this.listOpen && justDismissed(this, "comments")) return;
+          this.listOpen = !this.listOpen;
+          cx.notify();
+        })
         .child(svg("mods/branch-changes/comment.svg").size(14).flex_none().text_color(t.accent))
         .child(`${n} Comment${n === 1 ? "" : "s"}`)))
       .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.ansi1).child(this.note ?? ""))
@@ -469,6 +474,7 @@ export class Review {
     const paths = [...new Set([...this.files.map((f) => f.path), ...this.comments.map((c) => c.path)])].filter((p) => this.comments.some((c) => c.path === p));
     return div().absolute().left(12).bottom(8).w(380).rounded(12).border_1().border_color(t.border).bg(t.raised).shadow_lg().overflow_hidden()
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_mouse_down_out((_e, cx) => { this.listOpen = false; dismissed(this, "comments"); cx.notify(); })
       .child(v_flex().id("review-comment-list").max_h(420).overflow_y_scrollbar().p(6).gap(2).children(paths.map((path) => {
         const comments = this.comments.filter((c) => c.path === path), parts = path.split("/"), name = parts.pop();
         return v_flex().flex_none().gap(2)

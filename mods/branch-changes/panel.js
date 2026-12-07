@@ -2,6 +2,7 @@ import { div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { spaces, panes, focused, exec, watchFolder, theme, settings, shared, setShared, run } from "herdr";
 import { loadStack } from "./prs.js";
+import { dismissed, justDismissed } from "./popup.js";
 import { FILE_LIMIT, COMMIT_LIMIT, repoRoot, loadChanges, listRefs, viewKey, currentKey, baseKey } from "./git.js";
 
 // The side panel: the scope, the branch's commits and the changed files. A file click shows
@@ -48,7 +49,12 @@ export class Panel {
         .child(div().flex_1()).child(div().text_size(11).text_color(t.ansi2).child(`+${add}`)).child(div().text_size(11).text_color(t.ansi1).child(`−${del}`))
         .when(Boolean(this.pulls?.list?.length || this.pulls?.error), (e) => e.child(h_flex().id("open-pulls").h(22).px(6).gap(4).items_center().rounded(5).text_size(11).cursor_pointer()
           .text_color(this.showPulls ? t.foreground : t.muted).when(this.showPulls, (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover).text_color(t.foreground))
-          .on_click((_e, cx) => { this.showPulls = !this.showPulls; if (this.showPulls) this.loadPulls(cx, true); cx.notify(); })
+          .on_click((_e, cx) => {
+            if (!this.showPulls && justDismissed(this, "pulls")) return;
+            this.showPulls = !this.showPulls;
+            if (this.showPulls) this.loadPulls(cx, true);
+            cx.notify();
+          })
           .child(svg("mods/branch-changes/pull-request.svg").size(12).flex_none())
           .child(this.pulls?.error ? "PRs" : `PRs ${this.pulls.list.length}`)))
         .when(this.files.length > 0, (e) => e.child(div().id("open-review").h(22).px(8).flex().items_center().rounded(5).text_size(11).cursor_pointer()
@@ -88,6 +94,7 @@ export class Panel {
     const list = this.pulls.list ?? [], tone = (pr) => pr.state === "MERGED" ? t.ansi5 : pr.state === "CLOSED" ? t.ansi1 : pr.isDraft ? t.dim : t.ansi2;
     return div().absolute().top(46).right(10).w(380).rounded(10).border_1().border_color(t.border).bg(t.raised).shadow_lg().overflow_hidden()
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_mouse_down_out((_e, cx) => { this.showPulls = false; dismissed(this, "pulls"); cx.notify(); })
       .child(v_flex().p(6).gap(1)
         .child(h_flex().h(28).flex_none().px(8).gap(8).items_center()
           .child(div().text_size(12).text_color(t.muted).child("Pull Requests"))
@@ -132,6 +139,7 @@ export class Panel {
     const refs = this.matchingRefs();
     return div().absolute().top(80).right(10).w(300).rounded(10).border_1().border_color(t.border).bg(t.raised).shadow_lg().overflow_hidden()
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_mouse_down_out((_e, cx) => { this.closePicker(); dismissed(this, "base"); cx.notify(); })
       .child(v_flex().p(6).gap(4)
         .child(div().id("base-filter").h(30).flex_none().px(8).flex().items_center().rounded(6).border_1().border_color(t.border).bg(t.background)
           .child(Input.new(this.baseFilter).h_full().text_size(12).text_color(t.foreground)))
@@ -148,6 +156,7 @@ export class Panel {
 
   togglePicker(cx) {
     if (this.picking) { this.closePicker(); cx.notify(); return; }
+    if (justDismissed(this, "base")) return;
     this.picking = true; this.baseFilter.set_value(""); this.baseFilter.focus();
     const root = this.root, on = this.on;
     cx.spawn(async (cx) => {
