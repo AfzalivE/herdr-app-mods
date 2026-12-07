@@ -1,4 +1,4 @@
-import { div } from "gpui-kit";
+import { div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { spaces, panes, focused, exec, watchFolder, theme, settings, shared, setShared, run } from "herdr";
 import { dismissed, justDismissed } from "./popup.js";
@@ -35,7 +35,8 @@ export class Panel {
     const current = this.root ? shared(currentKey(this.root, this.on)) : null;
     return v_flex().id("branch-changes").relative().size_full().min_h(0).rounded(10).overflow_hidden().bg(t.background).border_1().border_color(t.border).text_color(t.foreground).text_size(13).track_focus(this.handle)
       .on_key_down((e, cx) => {
-        if (e.key === "escape" && this.picking) { this.closePicker(); cx.stop_propagation(); cx.notify(); }
+        if (e.key === "escape" && this.confirming) { this.confirming = null; cx.stop_propagation(); cx.notify(); }
+        else if (e.key === "escape" && this.picking) { this.closePicker(); cx.stop_propagation(); cx.notify(); }
         else if (e.key === "escape" && this.typing) { this.typing = false; this.handle.focus(); cx.stop_propagation(); cx.notify(); }
       })
       .child(h_flex().h(42).flex_none().px(14).gap(8).items_center().border_b(1).border_color(t.border)
@@ -57,14 +58,8 @@ export class Panel {
       .when(branchScope && Boolean(this.base), (e) => e.child(v_flex().id("branch-commits").flex_none().h(Math.min(160, (this.commits.length + 1) * 26 + 12)).overflow_y_scrollbar().p(6).border_b(1).border_color(t.border)
         .child(this.commitRow("commit-all", null, t))
         .children(this.commits.map((c) => this.commitRow(`commit-${c.hash}`, c, t)))))
-      .child(v_flex().id("changes-list").flex_1().min_h(0).overflow_y_scrollbar().p(6).children(this.files.map((f) => {
-        const parts = f.path.split("/"), name = parts.pop(), shown = f.path === current;
-        return h_flex().id(`change-${f.path}`).h(28).flex_none().pl(6).pr(8).gap(8).items_center().rounded(7).cursor_pointer().border_l(2).border_color(shown ? t.accent : "#00000000")
-          .when(shown, (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover)).on_click(() => this.review(f.path))
-          .child(div().w(14).text_size(11).text_color(f.status === "A" ? t.ansi2 : f.status === "D" ? t.ansi1 : f.status === "U" ? t.ansi1 : t.blocked).child(f.status))
-          .child(h_flex().flex_1().min_w(0).child(div().text_color(t.dim).truncate().child(parts.length ? parts.join("/") + "/" : "")).child(div().max_w(260).min_w(0).truncate().child(name)))
-          .when(f.add > 0, (e) => e.child(div().text_size(11).text_color(t.ansi2).child(`+${f.add}`))).when(f.del > 0, (e) => e.child(div().text_size(11).text_color(t.ansi1).child(`−${f.del}`)));
-      })).when(!this.files.length, (e) => e.child(div().p(8).text_color(t.dim).child(empty))))
+      .child(v_flex().id("changes-list").flex_1().min_h(0).overflow_y_scrollbar().p(6).children(this.files.map((f) => this.fileRow(f, current, t)))
+        .when(!this.files.length, (e) => e.child(div().p(8).text_color(t.dim).child(empty))))
       .when(this.limited, (el) => el.child(div().px(12).py(4).text_size(11).text_color(t.dim).child(`Showing the first ${FILE_LIMIT.toLocaleString()} changed files`)))
       .when(Boolean(this.note), (e) => e.child(div().px(10).pb(8).text_size(11).text_color(t.ansi1).child(this.note)))
       .when(!branchScope, (e) => e.child(h_flex().flex_none().p(10).gap(8).border_t(1).border_color(t.border)
@@ -200,6 +195,49 @@ export class Panel {
     cx.notify();
   }
 
+  // A changed file. In the Uncommitted scope, hovering shows a discard button; it asks in the row
+  // before throwing the changes away.
+  fileRow(f, current, t) {
+    const parts = f.path.split("/"), name = parts.pop(), shown = f.path === current;
+    const row = h_flex().id(`change-${f.path}`).h(28).flex_none().pl(6).pr(4).gap(8).items_center().rounded(7).border_l(2);
+    if (this.confirming === f.path) {
+      return row.border_color(t.ansi1).bg(t.raised)
+        .on_mouse_down_out((_e, cx) => { this.confirming = null; cx.notify(); })
+        .child(div().flex_1().min_w(0).truncate().text_size(12).child(f.fresh || f.status === "A" ? `Delete ${name}?` : `Discard changes to ${name}?`))
+        .child(smallButton(`discard-yes-${f.path}`, f.fresh || f.status === "A" ? "Delete" : "Discard", t.ansi1, t, (cx) => this.discard(f, cx)))
+        .child(smallButton(`discard-no-${f.path}`, "Cancel", null, t, (cx) => { this.confirming = null; cx.notify(); }));
+    }
+    const discardable = this.scope === "uncommitted" && !this.busy, hovered = this.hoverFile === f.path;
+    return row.cursor_pointer().border_color(shown ? t.accent : "#00000000")
+      .when(shown, (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover)).on_click(() => this.review(f.path))
+      .on_hover((on, cx) => { if (on) this.hoverFile = f.path; else if (this.hoverFile === f.path) this.hoverFile = null; cx.notify(); })
+      .child(div().w(14).text_size(11).text_color(f.status === "A" ? t.ansi2 : f.status === "D" ? t.ansi1 : f.status === "U" ? t.ansi1 : t.blocked).child(f.status))
+      .child(h_flex().flex_1().min_w(0).child(div().text_color(t.dim).truncate().child(parts.length ? parts.join("/") + "/" : "")).child(div().max_w(260).min_w(0).truncate().child(name)))
+      .when(f.add > 0, (e) => e.child(div().text_size(11).text_color(t.ansi2).child(`+${f.add}`))).when(f.del > 0, (e) => e.child(div().text_size(11).text_color(t.ansi1).child(`−${f.del}`)))
+      .when(discardable, (e) => e.child(div().id(`discard-${f.path}`).size(20).flex_none().flex().items_center().justify_center().rounded(5)
+        .when(!hovered, (e) => e.opacity(0)).text_color(t.muted).hover((s) => s.bg(t.raised).text_color(t.ansi1))
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .on_click((_e, cx) => { cx.stop_propagation(); this.confirming = f.path; cx.notify(); })
+        .child(svg("mods/branch-changes/discard.svg").size(13))));
+  }
+
+  // Puts a file back as it is in HEAD: a new file is removed (untracked ones deleted), any other is
+  // restored in the index and the working tree.
+  discard(f, cx) {
+    if (!this.root || this.busy || this.scope !== "uncommitted") return;
+    const root = this.root, on = this.on, context = this.context;
+    const args = f.fresh ? ["clean", "-f", "--", f.path] : f.status === "A" ? ["rm", "-f", "--", f.path] : ["restore", "--source=HEAD", "--staged", "--worktree", "--", f.path];
+    this.busy = true; this.confirming = null; this.note = null;
+    cx.spawn(async (cx) => {
+      try {
+        const r = await exec("git", args, { cwd: root, on });
+        if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim());
+      } catch (e) { if (key() === context) this.note = `Discard failed: ${e.message ?? e}`; }
+      finally { this.busy = false; this.refresh(cx); cx.notify(); }
+    });
+    cx.notify();
+  }
+
   commitChanges(cx) {
     if (this.scope !== "uncommitted" || !this.message.trim() || !this.root || this.busy || this.loading || this.context !== key()) return;
     const root = this.root, on = this.on, context = this.context, message = this.message.trim();
@@ -234,6 +272,15 @@ export class Panel {
       .when(!commit, (e) => e.child(div().flex_1().min_w(0).truncate().child("All changes"))
         .child(div().flex_none().text_size(11).text_color(t.dim).child("commits + working tree")));
   }
+}
+
+function smallButton(id, label, color, t, onClick) {
+  return div().id(id).h(22).px(8).flex().flex_none().items_center().rounded(5).cursor_pointer().text_size(11)
+    .bg(color ?? t.background).text_color(color ? "#ffffff" : t.foreground).border_1().border_color(color ?? t.border)
+    .hover((s) => color ? s.opacity(0.85) : s.bg(t.hover))
+    .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+    .on_click((_e, cx) => { cx.stop_propagation(); onClick(cx); })
+    .child(label);
 }
 
 // Where the focused terminal is. A focused mod pane (such as the review pane) has no folder,
