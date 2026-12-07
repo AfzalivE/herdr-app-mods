@@ -96,6 +96,18 @@ export async function listRefs(root, on) {
   return r.stdout.split("\n").map((l) => l.split("\t")).filter(([ref, symref]) => ref && !symref).map(([ref]) => ref);
 }
 
+// A changed file's new side, as lines: the commit's version, else the working tree's. Null when
+// it cannot be read as text.
+export async function loadSource(root, on, commit, path) {
+  let text;
+  if (commit) {
+    const r = await exec("git", [...READ, "show", `${commit}:${path}`], { cwd: root, on });
+    text = r.code === 0 ? r.stdout : null;
+  } else text = await readTextFile(`${root}/${path}`, { on }).catch(() => null);
+  if (text === null || text.includes("\0")) return null;
+  return text.replace(/\n$/, "").split("\n");
+}
+
 // The branch's fork point from `baseRef`, or from the default branch: origin's HEAD, else main or master.
 async function findBase(git, baseRef) {
   const remote = baseRef ? null : await git(["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"]);

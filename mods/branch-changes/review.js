@@ -1,10 +1,13 @@
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, v_virtual_list, VirtualListScrollHandle, ScrollHandle, TextareaState, Textarea } from "gpui-base";
 import { watchFolder, theme, settings, shared, setShared } from "herdr";
-import { loadChanges, loadDiffs, viewKey, currentKey } from "./git.js";
+import { loadChanges, loadDiffs, loadSource, viewKey, currentKey } from "./git.js";
 import { loadComments, saveComments, target, format, pasteToAgent } from "./comments.js";
 
-const FILE_ROW = 32, GAP_ROW = 24, LINE_ROW = 20, GUTTER = 55;
+const FILE_ROW = 32, GAP_ROW = 30, LINE_ROW = 20, GUTTER = 55;
+// A gap row's buttons, after the gutter: all hidden lines, or 10 more under the hunk above or
+// over the hunk below. Gaps of up to STEP_ALL lines get only the first.
+const GAP = { left: GUTTER + 10, top: 4, height: 22, step: 10, all: 20 };
 const COMMENT_HEAD = 26, COMMENT_LINE = 18, COMMENT_PAD = 10, COMMENT_LINES = 12;
 // The comment box is a list row, and rows take no handlers: the list's own press handler finds
 // its buttons by these offsets from the row's top left.
@@ -25,6 +28,9 @@ export class Review {
     this.files = []; this.diffs = {}; this.collapsed = new Set(); this.rows = []; this.sizes = []; this.tops = []; this.width = 300;
     this.comments = loadComments(this.root, this.on); this.selected = null; this.hover = null; this.editing = null;
     this.hoverCard = null; this.listOpen = false; this.hoverItem = null; this.bodyWidth = 600;
+    // Unchanged lines shown between hunks, by path: the diff they apply to and {top, bottom} per gap.
+    // The new side of each file whose gaps were opened, as lines (null: unreadable).
+    this.expanded = new Map(); this.sources = new Map();
     this.scroll = VirtualListScrollHandle.new(); this.scrollX = ScrollHandle.new(); this.handle = cx.focus_handle();
     this.composer = TextareaState.new({ placeholder: "Leave a comment", rows: 4 });
     this.composer.on("submit", (_e, cx) => this.saveComment(cx));
@@ -116,23 +122,8 @@ export class Review {
       if (this.collapsed.has(file.path)) return;
       const lines = this.diffs[file.path];
       if (!lines) return push({ kind: "note", key: `n:${file.path}`, text: "Loading…", fi, size: LINE_ROW });
-      const body = [];
-      let old = 0, next = 0, expected = 1;
-      lines.forEach((line, li) => {
-        const k = `${li}:${file.path}`, match = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@ ?(.*)$/.exec(line);
-        if (match) {
-          old = +match[1]; next = +match[2];
-          const skipped = next - expected, context = match[3];
-          if (skipped > 0 || context) body.push({ kind: "gap", key: k, text: [skipped > 0 ? `⋯ ${skipped} unchanged line${skipped === 1 ? "" : "s"}` : "⋯", context].filter(Boolean).join("   "), fi, size: GAP_ROW });
-          return;
-        }
-        width = Math.max(width, line.length * 7.5 + 90);
-        const kind = line[0], text = line.slice(1) || " ";
-        if (kind === "-") body.push({ kind, key: k, number: old++, text, fi, size: LINE_ROW });
-        else if (kind === "+") { body.push({ kind, key: k, number: next++, text, fi, size: LINE_ROW }); expected = next; }
-        else if (kind === " ") { old++; body.push({ kind, key: k, number: next++, text, fi, size: LINE_ROW }); expected = next; }
-        else if (kind !== "\\") body.push({ kind: "note", key: k, text: line, fi, size: LINE_ROW });
-      });
+      const body = this.fileBody(file, fi, lines);
+      for (const r of body) if (isLine(r)) width = Math.max(width, r.text.length * 7.5 + 90);
       const at = (c, r) => isLine(r) && (r.kind === "-") === (c.side === "old") && r.number === c.line;
       comments.filter((c) => !body.some((r) => at(c, r))).forEach((c) => push(commentRow(c, fi, true)));
       if (draft && !body.some((r) => at(draft, r))) push(composerRow(fi));
@@ -150,6 +141,64 @@ export class Review {
     let top = 0;
     this.tops = sizes.map((s) => { const at = top; top += s; return at; });
     this.rows = rows; this.sizes = sizes; this.width = width;
+  }
+
+  // A file's diff rows. Before each hunk, and after the last one when the file may go on, is a
+  // gap of unchanged lines: the part opened from the file's new side shows as context lines,
+  // and the rest as a row with buttons to show more.
+  fileBody(file, fi, lines) {
+    const path = file.path, signature = lines.join("\n");
+    if (this.expanded.get(path)?.signature !== signature) { this.expanded.set(path, { signature, gaps: {} }); this.sources.delete(path); }
+    const opened = this.expanded.get(path).gaps, source = this.sources.get(path);
+    const body = [];
+    let old = 0, next = 0, expected = 1, hunks = 0, trailing = 0;
+    const gap = (key, from, to, context) => {
+      const known = to !== null, total = known ? to - from + 1 : null;
+      if (known && total <= 0) return;
+      const open = opened[key] ?? { top: 0, bottom: 0 };
+      const top = source && known ? Math.min(open.top, total) : 0, bottom = source && known ? Math.min(open.bottom, total - top) : 0;
+      const line = (n) => ({ kind: " ", key: `e:${n}:${path}`, number: n, text: source[n - 1] || " ", fi, size: LINE_ROW });
+      for (let n = from; n < from + top; n++) body.push(line(n));
+      const hidden = known ? total - top - bottom : null;
+      if (hidden !== 0) body.push({ kind: "gap", key: `g:${key}:${path}`, path, gap: key, hidden, buttons: gapButtons(hidden, key !== "end"), context, fi, size: GAP_ROW });
+      for (let n = to - bottom + 1; known && n <= to; n++) body.push(line(n));
+    };
+    lines.forEach((text, li) => {
+      const k = `${li}:${path}`, match = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@ ?(.*)$/.exec(text);
+      if (match) {
+        old = +match[1]; next = +match[2]; hunks++; trailing = 0;
+        gap(`h${next}`, expected, next - 1, match[3]);
+        return;
+      }
+      const kind = text[0], rest = text.slice(1) || " ";
+      if (kind === "-") { body.push({ kind, key: k, number: old++, text: rest, fi, size: LINE_ROW }); trailing = 0; }
+      else if (kind === "+") { body.push({ kind, key: k, number: next++, text: rest, fi, size: LINE_ROW }); expected = next; trailing = 0; }
+      else if (kind === " ") { old++; body.push({ kind, key: k, number: next++, text: rest, fi, size: LINE_ROW }); expected = next; trailing++; }
+      else if (kind !== "\\") body.push({ kind: "note", key: k, text, fi, size: LINE_ROW });
+    });
+    // A hunk ends with fewer context lines than git's three only at the end of the file.
+    if (hunks && trailing >= 3 && file.status !== "D") gap("end", expected, source ? source.length : source === null ? expected - 1 : null, "");
+    return body;
+  }
+
+  // Opens part of a gap: all of it, 10 more lines under the hunk above, or 10 over the hunk below.
+  // Its file's new side is read the first time.
+  expand(row, id, cx) {
+    const state = this.expanded.get(row.path);
+    if (!state) return;
+    const open = state.gaps[row.gap] ??= { top: 0, bottom: 0 };
+    if (id === "all") open.top = Number.MAX_SAFE_INTEGER;
+    else if (id === "down") open.top += GAP.step;
+    else if (id === "up") open.bottom += GAP.step;
+    if (this.sources.has(row.path)) { this.build(); cx.notify(); return; }
+    const path = row.path, selection = this.selection;
+    cx.spawn(async (cx) => {
+      const lines = await loadSource(this.root, this.on, this.commit, path).catch(() => null);
+      if (this.selection !== selection || this.expanded.get(path) !== state) return;
+      this.sources.set(path, lines);
+      this.build();
+      cx.notify();
+    });
   }
 
   // Scrolls to the panel's last pick once its file is listed.
@@ -195,6 +244,11 @@ export class Review {
   press(e, cx) {
     const at = this.pointer(e);
     if (at && this.rows[at.index].kind === "composer") return this.pressBox(e, at.index, cx);
+    if (at && this.rows[at.index].kind === "gap") {
+      const row = this.rows[at.index], id = this.buttonAt(e, at.index, GAP.left, GAP.top, GAP.height, row.buttons);
+      if (id) this.expand(row, id, cx);
+      return;
+    }
     if (at && this.rows[at.index].kind === "comment") return this.pressCard(e, at.index, cx);
     this.handle.focus();
     if (!at || !at.gutter || !isLine(this.rows[at.index]) || this.editing) return;
@@ -433,7 +487,9 @@ export class Review {
             .when(hovered, (e) => e.child(h_flex().gap(6).child(iconFace("pencil", t)).child(iconFace("trash", t)))))
           .children(lines.map((l) => div().h(COMMENT_LINE).truncate().text_size(12).child(l || " "))));
     }
-    if (row.kind === "gap") return div().font_family(mono).w_full().h(GAP_ROW).flex_none().flex().items_center().px(12).truncate().bg(t.background).text_color(t.dim).text_size(11).child(row.text);
+    if (row.kind === "gap") return h_flex().w_full().h(GAP_ROW).flex_none().pl(GAP.left).pt(GAP.top).gap(10).items_start().bg(t.raised).border_t(1).border_b(1).border_color(t.border)
+      .child(buttonStrip(row.buttons, GAP.height, null, t))
+      .when(Boolean(row.context), (e) => e.child(div().h(GAP.height).flex().items_center().min_w(0).truncate().font_family(mono).text_size(11).text_color(t.dim).child(row.context)));
     if (row.kind === "note") return div().w_full().h(LINE_ROW).flex_none().px(12).truncate().text_color(t.dim).child(row.text);
     const { kind, number, text } = row, s = this.selected;
     const picked = s && index >= Math.min(s.from, s.to) && index <= Math.max(s.from, s.to);
@@ -475,6 +531,14 @@ function barButton(id, label, hint, t, onClick, primary = false) {
     .bg(primary ? t.solid : t.raised).text_color(primary ? t.solid_foreground : t.foreground).hover((s) => s.bg(primary ? t.solid : t.hover))
     .on_click((_e, cx) => onClick(cx))
     .child(label).when(Boolean(hint), (e) => e.child(div().text_size(11).text_color(primary ? t.solid_foreground : t.dim).child(hint)));
+}
+
+// The buttons of a gap of `hidden` lines (null: not known until the file is read).
+function gapButtons(hidden, between) {
+  if (hidden === null) return [{ id: "down", label: `+${GAP.step} more lines`, w: 124 }];
+  const all = { id: "all", label: `+${hidden} more line${hidden === 1 ? "" : "s"}`, w: Math.max(110, 50 + String(hidden).length * 8 + 70) };
+  if (hidden <= GAP.all) return [all];
+  return [all, { id: "down", label: `+${GAP.step} ↓`, w: 60 }, ...(between ? [{ id: "up", label: `+${GAP.step} ↑`, w: 60 }] : [])];
 }
 
 const commentSize = (c) => COMMENT_HEAD + COMMENT_LINE * Math.min(COMMENT_LINES, c.body.split("\n").length) + COMMENT_PAD + 4;
