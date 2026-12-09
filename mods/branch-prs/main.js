@@ -27,6 +27,7 @@ export default class BranchPrs extends View {
 
 class Button {
   constructor(cx) {
+    if (checking()) return;
     this.load(cx);
     cx.timer.every(5000, (cx) => this.load(cx));
     cx.timer.every(180000, (cx) => this.load(cx, true));

@@ -1,6 +1,6 @@
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { spaces, panes, focused, exec, watchFolder, theme, settings, shared, setShared, run } from "herdr";
+import { spaces, panes, focused, exec, watchFolder, theme, settings, shared, setShared, run, checking } from "herdr";
 import { dismissed, justDismissed } from "./popup.js";
 import { fileIcon } from "./fileicons.js";
 import { FILE_LIMIT, COMMIT_LIMIT, repoRoot, loadChanges, listRefs, viewKey, currentKey, baseKey } from "./git.js";
@@ -24,6 +24,7 @@ export class Panel {
     this.baseFilter = InputState.new({ placeholder: "Filter branches" });
     this.baseFilter.on("change", (_e, cx) => cx.notify());
     this.baseFilter.on("submit", (_e, cx) => { const [first] = this.matchingRefs(); if (first) this.pickBase(first, cx); });
+    if (checking()) return;
     this.refresh(cx);
     cx.timer.every(10000, (cx) => this.refresh(cx));
   }
