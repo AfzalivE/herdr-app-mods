@@ -1,16 +1,18 @@
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, v_virtual_list, VirtualListScrollHandle, ScrollHandle, TextareaState, Textarea, InputState, Input } from "gpui-base";
-import { watchFolder, theme, settings, shared, setShared } from "herdr";
+import { watchFolder, theme, settings, shared, setShared, checking } from "herdr";
 import { loadChanges, loadDiffs, loadSource, viewKey, currentKey } from "./git.js";
 import { loadComments, saveComments, target, format, pasteToAgent } from "./comments.js";
 import { dismissed, justDismissed } from "./popup.js";
+import { loadTags } from "./tags.js";
 
 // The list takes at most 10,000 rows; files past this many stay folded until clicked.
 const MAX_ROWS = 9800;
 const FILE_ROW = 32, GAP_ROW = 22, LINE_ROW = 20, GUTTER = 55;
 // Where a line's text starts in its row: the border, the "+" column, the number and a space.
 const TEXT_LEFT = 3 + 16 + 36 + 10;
-const MAX_MATCHES = 5000;
+const MAX_MATCHES = 5000, MAX_REFERENCES = 500, NAV = { w: 460, list: 300 };
+const IDENTIFIER = /^[A-Za-z_$][\w$]*$/;
 // A gap row's buttons, after the gutter: all hidden lines, or 10 more under the hunk above or
 // over the hunk below. Gaps of up to `all` lines get only the first.
 const GAP = { left: GUTTER + 10, top: 3, height: 16, step: 10, all: 20 };
@@ -28,13 +30,17 @@ const isLine = (row) => row?.kind === "+" || row?.kind === "-" || row?.kind === 
 // It follows the panel's scope, commit and file picks, and tells the panel which file is at its top.
 // The "+" on a line number (clicked, or dragged over a range) opens a comment box under the lines;
 // comments go to the tab's agent. Dragging over the lines' text selects it for copying, and
-// Cmd-F finds text in the lines shown.
+// Cmd-F finds text in the lines shown. Cmd-click on a name goes to its definition in the
+// changed files (from Universal Ctags), or lists its references in the review.
 export class Review {
   constructor({ root, on }, cx) {
     this.root = root; this.on = on ?? null;
     this.files = []; this.diffs = {}; this.collapsed = new Set(); this.rows = []; this.sizes = []; this.tops = []; this.width = 300;
     this.comments = loadComments(this.root, this.on); this.selected = null; this.hover = null; this.editing = null;
-    this.hoverCard = null; this.listOpen = false; this.hoverItem = null; this.bodyWidth = 600;
+    this.hoverCard = null; this.listOpen = false; this.hoverItem = null; this.bodyWidth = 600; this.bodyHeight = 400;
+    // The definitions or references list ({title, items, x, y}), the name under the pointer while
+    // Cmd is held ({index, start, end}), and the places navigation left, latest last.
+    this.nav = null; this.link = null; this.trail = [];
     // Unchanged lines shown between hunks, by path: the diff they apply to and {top, bottom} per gap.
     // The new side of each file whose gaps were opened, as lines (null: unreadable).
     this.expanded = new Map(); this.sources = new Map();
@@ -52,6 +58,7 @@ export class Review {
     this.scroll = VirtualListScrollHandle.new(); this.scrollX = ScrollHandle.new(); this.handle = cx.focus_handle();
     this.composer = TextareaState.new({ placeholder: "Leave a comment", rows: 4 });
     this.composer.on("submit", (_e, cx) => this.saveComment(cx));
+    if (checking()) return;
     this.refresh(cx);
     this.watch(cx);
     cx.timer.every(10000, (cx) => this.refresh(cx));
@@ -69,6 +76,7 @@ export class Review {
     this.range = this.textRange();
     return v_flex().id("branch-review").size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(13).track_focus(this.handle)
       .on_key_down((e, cx) => this.key(e, cx))
+      .on_modifiers_changed((e, cx) => { if (!e.modifiers.platform && this.link) { this.link = null; cx.notify(); } })
       .child(h_flex().h(36).flex_none().px(12).gap(8).items_center().border_b(1).border_color(t.border)
         .child(div().flex_1().min_w(0).truncate().font_semibold().child(title))
         .child(div().px(5).py(1).rounded(4).border_1().border_color(t.border).text_size(10).text_color(t.muted).child(`${this.files.length} files`))
@@ -80,7 +88,8 @@ export class Review {
         .on_mouse_up("left", (e, cx) => this.lift(e, cx))
         .on_window_mouse_up("left", (_e, cx) => this.release(cx))
         .on_size_change((size, cx) => {
-          const width = size.width / (Number(settings().zoom) || 1);
+          const zoom = Number(settings().zoom) || 1, width = size.width / zoom;
+          this.bodyHeight = size.height / zoom;
           if (Math.abs(width - this.bodyWidth) > 1) { this.bodyWidth = width; cx.notify(); }
         })
         .on_hover((hovered, cx) => {
@@ -100,7 +109,8 @@ export class Review {
           })
           .child("0".repeat(100)))
         .when(!this.rows.length, (e) => e.child(div().absolute().top(8).px(12).text_color(t.dim).child(empty)))
-        .when(this.listOpen && this.comments.length > 0, (e) => e.child(this.commentList(t))))
+        .when(this.listOpen && this.comments.length > 0, (e) => e.child(this.commentList(t)))
+        .when(Boolean(this.nav), (e) => e.child(this.navList(t))))
       .when(this.comments.length > 0 || Boolean(this.note), (e) => e.child(this.commentBar(t)));
   }
 
@@ -216,7 +226,7 @@ export class Review {
       const line = (n) => ({ kind: " ", key: `e:${n}:${path}`, number: n, text: source[n - 1] || " ", fi, size: LINE_ROW });
       for (let n = from; n < from + top; n++) body.push(line(n));
       const hidden = known ? total - top - bottom : null;
-      if (hidden !== 0) body.push({ kind: "gap", key: `g:${key}:${path}`, path, gap: key, hidden, buttons: gapButtons(hidden, key !== "end"), context, fi, size: GAP_ROW });
+      if (hidden !== 0) body.push({ kind: "gap", key: `g:${key}:${path}`, path, gap: key, hidden, from, to, first: from + top, last: known ? to - bottom : null, buttons: gapButtons(hidden, key !== "end"), context, fi, size: GAP_ROW });
       for (let n = to - bottom + 1; known && n <= to; n++) body.push(line(n));
     };
     lines.forEach((text, li) => {
@@ -240,20 +250,35 @@ export class Review {
   // Opens part of a gap: all of it, 10 more lines under the hunk above, or 10 over the hunk below.
   // Its file's new side is read the first time.
   expand(row, id, cx) {
+    this.openGap(row, (open) => {
+      if (id === "all") open.top = Number.MAX_SAFE_INTEGER;
+      else if (id === "down") open.top += GAP.step;
+      else if (id === "up") open.bottom += GAP.step;
+    }, cx);
+  }
+
+  // Opens a gap down to line `n` with 3 lines past it, or up to it, whichever shows fewer.
+  showLine(row, n, cx, then) {
+    this.openGap(row, (open) => {
+      const above = n - row.from + 4, below = row.to === null ? Infinity : row.to - n + 4;
+      if (above - open.top <= below - open.bottom) open.top = Math.max(open.top, above);
+      else open.bottom = Math.max(open.bottom, below);
+    }, cx, then);
+  }
+
+  // Changes how much of a gap is open, reading its file's new side the first time, then `then(cx)`.
+  openGap(row, change, cx, then = null) {
     const state = this.expanded.get(row.path);
     if (!state) return;
-    const open = state.gaps[row.gap] ??= { top: 0, bottom: 0 };
-    if (id === "all") open.top = Number.MAX_SAFE_INTEGER;
-    else if (id === "down") open.top += GAP.step;
-    else if (id === "up") open.bottom += GAP.step;
-    if (this.sources.has(row.path)) { this.build(); cx.notify(); return; }
+    change(state.gaps[row.gap] ??= { top: 0, bottom: 0 });
+    const done = (cx) => { this.build(); then?.(cx); cx.notify(); };
+    if (this.sources.has(row.path)) return done(cx);
     const path = row.path, selection = this.selection;
     cx.spawn(async (cx) => {
       const lines = await loadSource(this.root, this.on, this.commit, path).catch(() => null);
       if (this.selection !== selection || this.expanded.get(path) !== state) return;
       this.sources.set(path, lines);
-      this.build();
-      cx.notify();
+      done(cx);
     });
   }
 
@@ -309,6 +334,7 @@ export class Review {
       if (this.text) { this.text = null; cx.notify(); }
       return;
     }
+    if (!at.gutter && e.modifiers.platform) return this.navigate(at.index, this.column(e, at.index), false, cx);
     if (!at.gutter) return this.pressText(e, at.index, cx);
     if (this.editing) return;
     this.selected = { fi: this.rows[at.index].fi, from: at.index, to: at.index };
@@ -348,8 +374,10 @@ export class Review {
     }
     const card = at && this.rows[at.index].kind === "comment" ? at.index : null;
     const under = at && this.rowButton(e, at.index), button = under ? `${under.key}/${under.id}` : null;
-    if (index !== this.hover || card !== this.hoverCard || button !== this.hoverButton) {
-      this.hover = index; this.hoverCard = card; this.hoverButton = button;
+    const link = e.modifiers.platform && index !== null && !at.gutter ? this.nameAt(index, this.column(e, index)) : null;
+    const linkChanged = link?.index !== this.link?.index || link?.start !== this.link?.start;
+    if (index !== this.hover || card !== this.hoverCard || button !== this.hoverButton || linkChanged) {
+      this.hover = index; this.hoverCard = card; this.hoverButton = button; this.link = link;
       cx.notify();
     }
   }
@@ -418,10 +446,13 @@ export class Review {
   }
 
   // Cmd-F finds, Cmd-G and Cmd-Shift-G step through the matches. Cmd-C and Cmd-A copy and select
-  // the lines' text while the diff itself has the keyboard, not a text field.
+  // the lines' text while the diff itself has the keyboard, not a text field. F12 goes to the
+  // definition of the selected name, Shift-F12 lists its references, and Ctrl-minus goes back.
   key(e, cx) {
     const m = e.modifiers, cmd = m.platform && !m.control && !m.alt, key = e.key.toLowerCase(), diff = this.handle.is_focused();
     if (cmd && !m.shift && key === "f") this.openFind(cx);
+    else if (key === "f12" && diff && this.text) this.navigate(this.keyIndex.get(this.text.head.key), this.text.head.col, m.shift, cx);
+    else if (key === "-" && m.control && !m.platform && !m.alt) this.back(cx);
     else if (cmd && key === "g" && this.finding) this.step(m.shift ? -1 : 1, cx);
     else if (cmd && !m.shift && key === "c" && diff && this.range) cx.write_to_clipboard(this.selectedText());
     else if (cmd && !m.shift && key === "a" && diff) this.selectAll(cx);
@@ -430,7 +461,8 @@ export class Review {
   }
 
   escape(cx) {
-    if (this.finding && (this.findFocused || !this.editing)) this.closeFind(cx);
+    if (this.nav) { this.nav = null; cx.notify(); }
+    else if (this.finding && (this.findFocused || !this.editing)) this.closeFind(cx);
     else if (this.editing) this.cancelComment(cx);
     else if (this.listOpen) { this.listOpen = false; cx.notify(); }
     else if (this.text) { this.text = null; cx.notify(); }
@@ -632,6 +664,119 @@ export class Review {
         .child(buttonStrip(this.boxButtons(), BOX.buttonsHeight, "save", this.hovered("composer"), t)));
   }
 
+  // The name at a column of a line row, as {index, start, end}, or null on anything else.
+  nameAt(index, col) {
+    const row = this.rows[index];
+    if (!isLine(row)) return null;
+    const [start, end] = wordAt(row.text, col);
+    return IDENTIFIER.test(row.text.slice(start, end)) ? { index, start, end } : null;
+  }
+
+  // Goes to the definition of the name at a line's column, when ctags finds one in the changed
+  // files; lists them when there are several. On the definition itself, or with none, or with
+  // `references`, it lists the name's references in the review instead.
+  navigate(index, col, references, cx) {
+    const at = index === undefined ? null : this.nameAt(index, col);
+    if (!at) return;
+    const row = this.rows[index], name = row.text.slice(at.start, at.end);
+    const from = { path: this.files[row.fi].path, key: row.key, start: at.start, end: at.end };
+    const place = { x: TEXT_LEFT + at.start * this.charWidth - this.scrollX.offset().x, y: this.tops[index] - this.scroll.offset().y };
+    this.link = null;
+    if (references) return this.showReferences(name, from, place, null, cx);
+    const selection = this.selection, paths = this.files.filter((f) => f.status !== "D").map((f) => f.path);
+    cx.spawn(async (cx) => {
+      let tags;
+      try { tags = await loadTags(this.root, this.on, this.commit, paths); } catch (e) { this.note = e.message ?? String(e); cx.notify(); return; }
+      if (this.selection !== selection) return;
+      this.note = null;
+      const found = tags.filter((t) => t.name === name);
+      const here = row.kind !== "-" && found.some((d) => d.path === from.path && d.line === row.number);
+      if (!found.length || here) this.showReferences(name, from, place, here ? null : "No definition in the changes", cx);
+      else if (found.length === 1) this.goToDefinition(found[0], name, from, cx);
+      else {
+        this.nav = { ...place, title: `${found.length} definitions of ${name}`, items: found.map((d) => ({
+          definition: d, name, from, text: d.scope ? `${d.scope}.${d.name}` : d.name, where: `${d.kind} · ${d.path}:${d.line}` })) };
+        cx.notify();
+      }
+    });
+  }
+
+  // Lists where the name is used as a whole word in the changes' lines, folded files included.
+  showReferences(name, from, place, note, cx) {
+    const items = [];
+    this.files.forEach((file, fi) => {
+      const lines = this.diffs[file.path];
+      if (!lines) return;
+      for (const row of this.fileBody(file, fi, lines)) {
+        if (!isLine(row) || items.length >= MAX_REFERENCES) continue;
+        for (const start of occurrences(row.text, name)) {
+          if (row.key === from.key && start === from.start) continue;
+          items.push({ target: { path: file.path, key: row.key, start, end: start + name.length }, from, text: row.text.trim(),
+            where: `${file.path}:${row.number}${row.kind === "-" ? " (removed)" : ""}` });
+        }
+      }
+    });
+    const count = `${items.length}${items.length >= MAX_REFERENCES ? "+" : ""} reference${items.length === 1 ? "" : "s"} to ${name}`;
+    this.nav = { ...place, title: note ? `${note} · ${count}` : count, items };
+    cx.notify();
+  }
+
+  pick(item, cx) {
+    this.nav = null;
+    if (item.definition) this.goToDefinition(item.definition, item.name, item.from, cx);
+    else this.goTo(item.target, item.from, cx);
+  }
+
+  // Shows a definition's line, opening the gap it is in when the review hides it.
+  goToDefinition(definition, name, from, cx, opened = false) {
+    const { path, line } = definition;
+    if (this.unfold(path)) this.build();
+    const fi = this.files.findIndex((f) => f.path === path);
+    const row = this.rows.find((r) => r.fi === fi && (r.kind === "+" || r.kind === " ") && r.number === line);
+    if (row) {
+      const start = occurrences(row.text, name)[0] ?? 0;
+      return this.goTo({ path, key: row.key, start, end: start + (row.text.startsWith(name, start) ? name.length : 0) }, from, cx);
+    }
+    const gap = this.rows.find((r) => r.kind === "gap" && r.fi === fi && line >= r.first && (r.last === null || line <= r.last));
+    if (gap && !opened) return this.showLine(gap, line, cx, (cx) => this.goToDefinition(definition, name, from, cx, true));
+    this.note = `${name} is defined at ${path}:${line}, which the review does not show`;
+    cx.notify();
+  }
+
+  // Selects a name in a line and scrolls it to the middle, remembering `from` for going back.
+  goTo(target, from, cx) {
+    if (this.unfold(target.path)) this.build();
+    const index = this.keyIndex.get(target.key);
+    if (index === undefined) return;
+    if (from) this.trail = [...this.trail.slice(-49), from];
+    this.text = { anchor: { key: target.key, col: target.start }, head: { key: target.key, col: target.end } };
+    this.scroll.scroll_to_item(index, "center");
+    this.handle.focus();
+    cx.notify();
+  }
+
+  back(cx) {
+    const last = this.trail.pop();
+    if (last) this.goTo(last, null, cx);
+  }
+
+  // The definitions or references, under the name they are for (over it, low in the pane).
+  navList(t) {
+    const { x, y, title, items } = this.nav, below = y + LINE_ROW + NAV.list + 40 < this.bodyHeight || y < this.bodyHeight / 2;
+    const left = Math.max(8, Math.min(x - 8, this.bodyWidth - NAV.w - 8));
+    return v_flex().absolute().left(left).w(NAV.w).rounded(10).border_1().border_color(t.border).bg(t.raised).shadow_lg().overflow_hidden()
+      .when(below, (e) => e.top(y + LINE_ROW + 2)).when(!below, (e) => e.bottom(this.bodyHeight - y + 2))
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_mouse_down_out((_e, cx) => { this.nav = null; cx.notify(); })
+      .child(div().h(28).flex_none().px(10).flex().items_center().border_b(1).border_color(t.border).truncate().text_size(11).text_color(t.dim).child(title))
+      .when(!items.length, (e) => e.child(div().px(10).py(8).text_size(12).text_color(t.dim).child("Nothing else in the review uses it")))
+      .child(v_flex().id("review-nav-list").max_h(NAV.list).overflow_y_scrollbar().p(4).children(items.map((item, i) =>
+        v_flex().id(`review-nav-${i}`).flex_none().px(8).py(4).rounded(6).cursor_pointer().hover((s) => s.bg(t.hover))
+          .on_click((_e, cx) => this.pick(item, cx))
+          .child(div().truncate().font_family(monoFont()).text_size(12).child(item.text || " "))
+          .child(div().truncate().text_size(11).text_color(t.dim).child(item.where)))));
+  }
+
   findBar(t) {
     const query = this.findInput.value(), n = this.matches.length;
     const count = !query ? "" : n ? `${this.match + 1}/${n}${n >= MAX_MATCHES ? "+" : ""}` : "No results";
@@ -737,14 +882,15 @@ export class Review {
         .when(plus, (e) => e.child(div().size(14).rounded(3).bg(t.accent).text_color("#ffffff").text_size(11).flex().items_center().justify_center().child("+"))))
       .child(div().w(36).flex_none().text_right().text_color(t.dim).child(String(number)))
       .child(div().w(10).flex_none())
-      .child(div().flex_1().min_w(0).truncate().relative().cursor_text()
+      .child(div().flex_1().min_w(0).truncate().relative().when(this.link?.index === index, (e) => e.cursor_pointer()).when(this.link?.index !== index, (e) => e.cursor_text())
         .children(this.marks(index, text.length, t).map((m) => div().absolute().top(0).bottom(0).left(m.start * this.charWidth)
-          .w(Math.max(m.end - m.start, 0.5) * this.charWidth).bg(m.color).when(Boolean(m.border), (e) => e.border_1().border_color(m.border))))
+          .w(Math.max(m.end - m.start, 0.5) * this.charWidth).bg(m.color).when(Boolean(m.border), (e) => e.border_1().border_color(m.border))
+          .when(Boolean(m.underline), (e) => e.border_b(1).border_color(m.underline))))
         .child(text));
   }
 
-  // What is drawn behind a line's text: find matches, then the text selection, which takes a
-  // little more past the text's end when it goes on to the next line.
+  // What is drawn behind a line's text: find matches, the text selection, which takes a little
+  // more past the text's end when it goes on to the next line, and the Cmd-hovered name's underline.
   marks(index, length, t) {
     const marks = (this.matchRows.get(index) ?? []).map((m) => m === this.matches[this.match]
       ? { start: m.start, end: m.end, color: t.ansi3 + "88", border: t.ansi3 } : { start: m.start, end: m.end, color: t.ansi3 + "40" });
@@ -753,6 +899,7 @@ export class Review {
       const start = index === range.from.index ? range.from.col : 0, end = index === range.to.index ? range.to.col : length + 0.5;
       if (end > start) marks.push({ start, end, color: t.selection });
     }
+    if (this.link?.index === index) marks.push({ start: this.link.start, end: this.link.end, color: "#00000000", underline: t.accent });
     return marks;
   }
 }
@@ -810,6 +957,15 @@ function wordAt(text, col) {
   while (start > 0 && word.test(text[start - 1])) start--;
   while (end < text.length && word.test(text[end])) end++;
   return start === end ? [col, Math.min(col + 1, text.length)] : [start, end];
+}
+
+// Where `name` starts as a whole word in `text`.
+function occurrences(text, name) {
+  const starts = [], word = /[\w$]/;
+  for (let at = text.indexOf(name); at >= 0; at = text.indexOf(name, at + name.length)) {
+    if (!word.test(text[at - 1] ?? "") && !word.test(text[at + name.length] ?? "")) starts.push(at);
+  }
+  return starts;
 }
 
 const monoFont = () => settings().font_family ?? "JetBrains Mono";
