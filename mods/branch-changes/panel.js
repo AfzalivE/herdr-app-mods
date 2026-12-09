@@ -2,6 +2,7 @@ import { div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { spaces, panes, focused, exec, watchFolder, theme, settings, shared, setShared, run } from "herdr";
 import { dismissed, justDismissed } from "./popup.js";
+import { fileIcon } from "./fileicons.js";
 import { FILE_LIMIT, COMMIT_LIMIT, repoRoot, loadChanges, listRefs, viewKey, currentKey, baseKey } from "./git.js";
 
 // The side panel: the scope, the branch's commits and the changed files. A file click shows
@@ -58,7 +59,11 @@ export class Panel {
       .when(branchScope && Boolean(this.base), (e) => e.child(v_flex().id("branch-commits").flex_none().h(Math.min(160, (this.commits.length + 1) * 26 + 12)).overflow_y_scrollbar().p(6).border_b(1).border_color(t.border)
         .child(this.commitRow("commit-all", null, t))
         .children(this.commits.map((c) => this.commitRow(`commit-${c.hash}`, c, t)))))
-      .child(v_flex().id("changes-list").flex_1().min_h(0).overflow_y_scrollbar().p(6).children(this.files.map((f) => this.fileRow(f, current, t)))
+      .child(v_flex().id("changes-list").flex_1().min_h(0).overflow_y_scrollbar().p(6)
+        .on_size_change((size, cx) => {
+          const width = size.width / (Number(settings().zoom) || 1);
+          if (Math.abs(width - (this.listWidth ?? 0)) > 1) { this.listWidth = width; cx.notify(); }
+        }).children(this.files.map((f) => this.fileRow(f, current, t)))
         .when(!this.files.length, (e) => e.child(div().p(8).text_color(t.dim).child(empty))))
       .when(this.limited, (el) => el.child(div().px(12).py(4).text_size(11).text_color(t.dim).child(`Showing the first ${FILE_LIMIT.toLocaleString()} changed files`)))
       .when(Boolean(this.note), (e) => e.child(div().px(10).pb(8).text_size(11).text_color(t.ansi1).child(this.note)))
@@ -208,17 +213,22 @@ export class Panel {
         .child(smallButton(`discard-no-${f.path}`, "Cancel", null, t, (cx) => { this.confirming = null; cx.notify(); }));
     }
     const discardable = this.scope === "uncommitted" && !this.busy, hovered = this.hoverFile === f.path;
+    const { icon, color } = fileIcon(name), [letter, tone] = statusMark(f, t);
+    // The folder loses its start, not its end, when the row is short: the nearest folders say most.
+    const room = Math.floor(((this.listWidth ?? 360) - 12 - 6 - 16 - 8 - name.length * 7.4 - 8 - 14 - 8 - (discardable ? 28 : 0) - 8) / 6.4);
+    const folder = parts.join("/"), shortFolder = folder.length <= room ? folder : room > 2 ? `…${folder.slice(folder.length - room + 1)}` : "";
     return row.cursor_pointer().border_color(shown ? t.accent : "#00000000")
       .when(shown, (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover)).on_click(() => this.review(f.path))
       .on_hover((on, cx) => { if (on) this.hoverFile = f.path; else if (this.hoverFile === f.path) this.hoverFile = null; cx.notify(); })
-      .child(div().w(14).text_size(11).text_color(f.status === "A" ? t.ansi2 : f.status === "D" ? t.ansi1 : f.status === "U" ? t.ansi1 : t.blocked).child(f.status))
-      .child(h_flex().flex_1().min_w(0).child(div().text_color(t.dim).truncate().child(parts.length ? parts.join("/") + "/" : "")).child(div().max_w(260).min_w(0).truncate().child(name)))
-      .when(f.add > 0, (e) => e.child(div().text_size(11).text_color(t.ansi2).child(`+${f.add}`))).when(f.del > 0, (e) => e.child(div().text_size(11).text_color(t.ansi1).child(`−${f.del}`)))
+      .child(svg(icon).size(16).flex_none().text_color(color ?? t.muted))
+      .child(div().flex_none().max_w_full().truncate().text_size(13).child(name))
+      .child(div().flex_1().min_w(0).truncate().text_right().text_size(12).text_color(t.dim).child(shortFolder))
       .when(discardable, (e) => e.child(div().id(`discard-${f.path}`).size(20).flex_none().flex().items_center().justify_center().rounded(5)
         .when(!hovered, (e) => e.opacity(0)).text_color(t.muted).hover((s) => s.bg(t.raised).text_color(t.ansi1))
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
         .on_click((_e, cx) => { cx.stop_propagation(); this.confirming = f.path; cx.notify(); })
-        .child(svg("mods/branch-changes/discard.svg").size(13))));
+        .child(svg("mods/branch-changes/discard.svg").size(13))))
+      .child(div().w(14).flex_none().text_right().font_semibold().text_size(12).text_color(tone).child(letter));
   }
 
   // Puts a file back as it is in HEAD: a new file is removed (untracked ones deleted), any other is
@@ -272,6 +282,15 @@ export class Panel {
       .when(!commit, (e) => e.child(div().flex_1().min_w(0).truncate().child("All changes"))
         .child(div().flex_none().text_size(11).text_color(t.dim).child("commits + working tree")));
   }
+}
+
+// A file's status letter and color: Modified, Added, Deleted, Untracked, or C for a merge conflict.
+function statusMark(f, t) {
+  if (f.fresh) return ["U", t.ansi2];
+  if (f.status === "U") return ["C", t.ansi1];
+  if (f.status === "A") return ["A", t.ansi2];
+  if (f.status === "D") return ["D", t.ansi1];
+  return [f.status, t.ansi3];
 }
 
 function smallButton(id, label, color, t, onClick) {
