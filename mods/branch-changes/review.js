@@ -1,5 +1,5 @@
 import { div, svg } from "gpui-kit";
-import { v_flex, h_flex, Scrollbar, v_virtual_list, VirtualListScrollHandle, ScrollHandle, TextareaState, Textarea } from "gpui-base";
+import { v_flex, h_flex, Scrollbar, v_virtual_list, VirtualListScrollHandle, ScrollHandle, TextareaState, Textarea, InputState, Input } from "gpui-base";
 import { watchFolder, theme, settings, shared, setShared } from "herdr";
 import { loadChanges, loadDiffs, loadSource, viewKey, currentKey } from "./git.js";
 import { loadComments, saveComments, target, format, pasteToAgent } from "./comments.js";
@@ -8,6 +8,9 @@ import { dismissed, justDismissed } from "./popup.js";
 // The list takes at most 10,000 rows; files past this many stay folded until clicked.
 const MAX_ROWS = 9800;
 const FILE_ROW = 32, GAP_ROW = 22, LINE_ROW = 20, GUTTER = 55;
+// Where a line's text starts in its row: the border, the "+" column, the number and a space.
+const TEXT_LEFT = 3 + 16 + 36 + 10;
+const MAX_MATCHES = 5000;
 // A gap row's buttons, after the gutter: all hidden lines, or 10 more under the hunk above or
 // over the hunk below. Gaps of up to `all` lines get only the first.
 const GAP = { left: GUTTER + 10, top: 3, height: 16, step: 10, all: 20 };
@@ -24,7 +27,8 @@ const isLine = (row) => row?.kind === "+" || row?.kind === "-" || row?.kind === 
 // The review pane: every changed file's diff in one list, for the repository in its props.
 // It follows the panel's scope, commit and file picks, and tells the panel which file is at its top.
 // The "+" on a line number (clicked, or dragged over a range) opens a comment box under the lines;
-// comments go to the tab's agent.
+// comments go to the tab's agent. Dragging over the lines' text selects it for copying, and
+// Cmd-F finds text in the lines shown.
 export class Review {
   constructor({ root, on }, cx) {
     this.root = root; this.on = on ?? null;
@@ -36,6 +40,15 @@ export class Review {
     this.expanded = new Map(); this.sources = new Map();
     // Files folded only for the row limit (`limited`), and those clicked open anyway, latest first.
     this.limited = new Set(); this.wanted = [];
+    // The text selection, {anchor, head}, each {key, col}: a row and a character in its text.
+    // Lines are drawn in a monospace font, `charWidth` pixels a character.
+    this.text = null; this.charWidth = 7.2; this.keyIndex = new Map();
+    this.finding = false; this.findFocused = false; this.matches = []; this.match = -1; this.matchRows = new Map();
+    this.findInput = InputState.new({ placeholder: "Find in changes" });
+    this.findInput.on("change", (_e, cx) => { this.search(); this.revealMatch(); cx.notify(); });
+    this.findInput.on("submit", (e, cx) => this.step(e.shift ? -1 : 1, cx));
+    this.findInput.on("focus", () => { this.findFocused = true; });
+    this.findInput.on("blur", () => { this.findFocused = false; });
     this.scroll = VirtualListScrollHandle.new(); this.scrollX = ScrollHandle.new(); this.handle = cx.focus_handle();
     this.composer = TextareaState.new({ placeholder: "Leave a comment", rows: 4 });
     this.composer.on("submit", (_e, cx) => this.saveComment(cx));
@@ -53,12 +66,14 @@ export class Review {
     const commit = this.commits?.find((c) => c.hash === this.commit);
     const title = commit ? `${commit.short} ${commit.subject}` : this.scope === "branch" ? (this.base ? `${this.branch} vs ${this.base.ref}` : "Branch") : "Uncommitted changes";
     const empty = this.error || (this.loading && !this.files.length ? "Loading changes…" : "No changes");
+    this.range = this.textRange();
     return v_flex().id("branch-review").size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(13).track_focus(this.handle)
       .on_key_down((e, cx) => this.key(e, cx))
       .child(h_flex().h(36).flex_none().px(12).gap(8).items_center().border_b(1).border_color(t.border)
         .child(div().flex_1().min_w(0).truncate().font_semibold().child(title))
         .child(div().px(5).py(1).rounded(4).border_1().border_color(t.border).text_size(10).text_color(t.muted).child(`${this.files.length} files`))
         .child(div().text_size(11).text_color(t.ansi2).child(`+${add}`)).child(div().text_size(11).text_color(t.ansi1).child(`−${del}`)))
+      .when(this.finding, (e) => e.child(this.findBar(t)))
       .child(div().id("review-body").flex_1().min_h(0).relative()
         .on_mouse_down("left", (e, cx) => this.press(e, cx))
         .on_mouse_move((e, cx) => this.move(e, cx))
@@ -78,6 +93,12 @@ export class Review {
             (range) => this.rows.slice(range.start, range.end).map((row, k) => this.row(row, range.start + k, t))).track_scroll(this.scroll)
             .on_item_click((key, cx) => this.clickItem(key, cx)).size_full())))
         .child(Scrollbar.vertical("review-diff").viewport_from_layout().absolute().inset_0())
+        .child(div().id("review-char-probe").absolute().top(0).left(0).opacity(0).whitespace_nowrap().font_family(monoFont()).text_size(12)
+          .on_size_change((size, cx) => {
+            const width = size.width / (Number(settings().zoom) || 1) / 100;
+            if (width > 0 && Math.abs(width - this.charWidth) > 0.01) { this.charWidth = width; this.build(); cx.notify(); }
+          })
+          .child("0".repeat(100)))
         .when(!this.rows.length, (e) => e.child(div().absolute().top(8).px(12).text_color(t.dim).child(empty)))
         .when(this.listOpen && this.comments.length > 0, (e) => e.child(this.commentList(t))))
       .when(this.comments.length > 0 || Boolean(this.note), (e) => e.child(this.commentBar(t)));
@@ -132,7 +153,7 @@ export class Review {
       if (!lines) return [{ kind: "note", key: `n:${file.path}`, text: "Loading…", fi, size: LINE_ROW }];
       const comments = this.comments.filter((c) => c.path === file.path), draft = fresh?.path === file.path ? fresh : null;
       const body = this.fileBody(file, fi, lines), section = [];
-      for (const r of body) if (isLine(r)) width = Math.max(width, r.text.length * 7.5 + 90);
+      for (const r of body) if (isLine(r)) width = Math.max(width, r.text.length * this.charWidth + TEXT_LEFT + 25);
       const at = (c, r) => isLine(r) && (r.kind === "-") === (c.side === "old") && r.number === c.line;
       comments.filter((c) => !body.some((r) => at(c, r))).forEach((c) => section.push(commentRow(c, fi, true)));
       if (draft && !body.some((r) => at(draft, r))) section.push(composerRow(fi));
@@ -173,6 +194,9 @@ export class Review {
     let top = 0;
     this.tops = sizes.map((s) => { const at = top; top += s; return at; });
     this.rows = rows; this.sizes = sizes; this.width = width;
+    this.keyIndex = new Map(rows.map((r, i) => [r.key, i]));
+    if (this.text && !(this.keyIndex.has(this.text.anchor.key) && this.keyIndex.has(this.text.head.key))) this.text = null;
+    this.search();
   }
 
   // A file's diff rows. Before each hunk, and after the last one when the file may go on, is a
@@ -281,14 +305,43 @@ export class Review {
       return;
     }
     this.handle.focus();
-    if (!at || !at.gutter || !isLine(this.rows[at.index]) || this.editing) return;
+    if (!at || !isLine(this.rows[at.index])) {
+      if (this.text) { this.text = null; cx.notify(); }
+      return;
+    }
+    if (!at.gutter) return this.pressText(e, at.index, cx);
+    if (this.editing) return;
     this.selected = { fi: this.rows[at.index].fi, from: at.index, to: at.index };
-    this.dragging = true; this.note = null;
+    this.dragging = true; this.note = null; this.text = null;
     cx.notify();
+  }
+
+  // A press on a line's text: one click starts a selection, two select a word, three the line.
+  // Shift moves the selection's end to the press.
+  pressText(e, index, cx) {
+    const row = this.rows[index], col = this.column(e, index), point = (c) => ({ key: row.key, col: c });
+    if (e.modifiers.shift && this.text) this.text.head = point(col);
+    else if (e.click_count === 2) { const [start, end] = wordAt(row.text, col); this.text = { anchor: point(start), head: point(end) }; }
+    else if (e.click_count >= 3) this.text = { anchor: point(0), head: point(row.text.length) };
+    else this.text = { anchor: point(col), head: point(col) };
+    this.selecting = e.click_count < 2;
+    cx.notify();
+  }
+
+  // The character boundary nearest the pointer in a line row's text.
+  column(e, index) {
+    const zoom = Number(settings().zoom) || 1, x = e.local_position.x / zoom + this.scrollX.offset().x - TEXT_LEFT;
+    return Math.max(0, Math.min(this.rows[index].text.length, Math.round(x / this.charWidth)));
   }
 
   move(e, cx) {
     const at = this.pointer(e), index = at && isLine(this.rows[at.index]) ? at.index : null;
+    if (this.selecting && e.pressed_button === "left") {
+      if (!at) return;
+      const head = { key: this.rows[at.index].key, col: index === null ? 0 : this.column(e, index) };
+      if (head.key !== this.text.head.key || head.col !== this.text.head.col) { this.text.head = head; cx.notify(); }
+      return;
+    }
     if (this.dragging && e.pressed_button === "left") {
       if (index !== null && this.rows[index].fi === this.selected.fi && index !== this.selected.to) { this.selected.to = index; cx.notify(); }
       return;
@@ -302,6 +355,7 @@ export class Review {
   }
 
   release(cx) {
+    this.selecting = false;
     if (!this.dragging) return;
     this.dragging = false;
     this.startComment(cx);
@@ -363,12 +417,108 @@ export class Review {
     if (key.startsWith("f:")) this.toggle(key.slice(2), cx);
   }
 
+  // Cmd-F finds, Cmd-G and Cmd-Shift-G step through the matches. Cmd-C and Cmd-A copy and select
+  // the lines' text while the diff itself has the keyboard, not a text field.
   key(e, cx) {
-    if (e.key !== "escape") return;
-    if (this.editing) this.cancelComment(cx);
-    else if (this.listOpen) { this.listOpen = false; cx.notify(); }
-    else return;
+    const m = e.modifiers, cmd = m.platform && !m.control && !m.alt, key = e.key.toLowerCase(), diff = this.handle.is_focused();
+    if (cmd && !m.shift && key === "f") this.openFind(cx);
+    else if (cmd && key === "g" && this.finding) this.step(m.shift ? -1 : 1, cx);
+    else if (cmd && !m.shift && key === "c" && diff && this.range) cx.write_to_clipboard(this.selectedText());
+    else if (cmd && !m.shift && key === "a" && diff) this.selectAll(cx);
+    else if (key !== "escape" || !this.escape(cx)) return;
     cx.stop_propagation();
+  }
+
+  escape(cx) {
+    if (this.finding && (this.findFocused || !this.editing)) this.closeFind(cx);
+    else if (this.editing) this.cancelComment(cx);
+    else if (this.listOpen) { this.listOpen = false; cx.notify(); }
+    else if (this.text) { this.text = null; cx.notify(); }
+    else return false;
+    return true;
+  }
+
+  // The selection as row indices and columns, start first. Null when nothing is selected.
+  textRange() {
+    if (!this.text) return null;
+    const at = ({ key, col }) => ({ index: this.keyIndex.get(key), col });
+    let from = at(this.text.anchor), to = at(this.text.head);
+    if (from.index === undefined || to.index === undefined) return null;
+    if (to.index < from.index || (to.index === from.index && to.col < from.col)) [from, to] = [to, from];
+    return from.index === to.index && from.col === to.col ? null : { from, to };
+  }
+
+  selectedText() {
+    const range = this.textRange(), lines = [];
+    if (!range) return "";
+    for (let i = range.from.index; i <= range.to.index; i++) {
+      const row = this.rows[i];
+      if (!isLine(row)) continue;
+      const text = row.text === " " ? "" : row.text;
+      lines.push(text.slice(i === range.from.index ? range.from.col : 0, i === range.to.index ? range.to.col : text.length));
+    }
+    return lines.join("\n");
+  }
+
+  selectAll(cx) {
+    const lines = this.rows.filter(isLine), first = lines[0], last = lines[lines.length - 1];
+    if (!first) return;
+    this.text = { anchor: { key: first.key, col: 0 }, head: { key: last.key, col: last.text.length } };
+    cx.notify();
+  }
+
+  // Opens the find bar with its query selected, or the selected text when it is on one line.
+  openFind(cx) {
+    const picked = this.selectedText();
+    if (picked && !picked.includes("\n")) this.findInput.set_value(picked);
+    this.finding = true;
+    this.findInput.set_selected_range({ start: 0, end: this.findInput.value().length });
+    this.findInput.focus();
+    this.search();
+    this.revealMatch();
+    cx.notify();
+  }
+
+  closeFind(cx) {
+    this.finding = false;
+    this.search();
+    this.handle.focus();
+    cx.notify();
+  }
+
+  // Finds the query, ignoring case, in the lines shown. The current match stays on the same text
+  // while it still matches; otherwise it is the first one from the top of the view down.
+  search() {
+    const query = this.finding ? this.findInput.value().toLowerCase() : "", previous = this.matches[this.match];
+    this.matches = []; this.matchRows = new Map(); this.match = -1;
+    if (!query) return;
+    for (let i = 0; i < this.rows.length && this.matches.length < MAX_MATCHES; i++) {
+      const row = this.rows[i];
+      if (!isLine(row)) continue;
+      const text = row.text.toLowerCase();
+      for (let at = text.indexOf(query); at >= 0 && this.matches.length < MAX_MATCHES; at = text.indexOf(query, at + query.length)) {
+        const match = { index: i, key: row.key, start: at, end: at + query.length };
+        this.matches.push(match);
+        this.matchRows.set(i, [...this.matchRows.get(i) ?? [], match]);
+      }
+    }
+    if (!this.matches.length) return;
+    const same = previous ? this.matches.findIndex((m) => m.key === previous.key && m.start === previous.start) : -1;
+    const top = this.rowAt(0);
+    this.match = same >= 0 ? same : Math.max(0, this.matches.findIndex((m) => m.index >= top));
+  }
+
+  step(by, cx) {
+    const n = this.matches.length;
+    if (!n) return;
+    this.match = (this.match + by + n) % n;
+    this.revealMatch();
+    cx.notify();
+  }
+
+  revealMatch() {
+    const match = this.matches[this.match];
+    if (match) this.scroll.scroll_to_item(match.index, "center");
   }
 
   selectedTarget() {
@@ -482,6 +632,18 @@ export class Review {
         .child(buttonStrip(this.boxButtons(), BOX.buttonsHeight, "save", this.hovered("composer"), t)));
   }
 
+  findBar(t) {
+    const query = this.findInput.value(), n = this.matches.length;
+    const count = !query ? "" : n ? `${this.match + 1}/${n}${n >= MAX_MATCHES ? "+" : ""}` : "No results";
+    return h_flex().h(36).flex_none().px(12).gap(6).items_center().border_b(1).border_color(t.border)
+      .child(div().id("review-find").flex_1().min_w(0).h(26).px(8).flex().items_center().rounded(6).border_1().border_color(t.accent).cursor_text()
+        .child(Input.new(this.findInput).h_full().text_size(12).text_color(t.foreground)))
+      .child(div().flex_none().min_w(56).text_right().text_size(11).text_color(query && !n ? t.ansi1 : t.dim).child(count))
+      .child(textButton("find-prev", "↑", t, (cx) => this.step(-1, cx)))
+      .child(textButton("find-next", "↓", t, (cx) => this.step(1, cx)))
+      .child(textButton("find-close", "✕", t, (cx) => this.closeFind(cx)));
+  }
+
   commentBar(t) {
     const n = this.comments.length;
     return h_flex().flex_none().h(40).px(12).gap(8).items_center().border_t(1).border_color(t.border)
@@ -529,7 +691,7 @@ export class Review {
   }
 
   row(row, index, t) {
-    const mono = settings().font_family ?? "JetBrains Mono";
+    const mono = monoFont();
     if (row.kind === "file") {
       const { file } = row, parts = file.path.split("/"), name = parts.pop(), open = !this.collapsed.has(file.path) && !row.limited;
       return h_flex().id(row.key).w_full().h(FILE_ROW).flex_none().px(10).gap(8).items_center().bg(t.raised).border_t(1).border_b(1).border_color(t.border).cursor_pointer().text_size(13)
@@ -575,8 +737,31 @@ export class Review {
         .when(plus, (e) => e.child(div().size(14).rounded(3).bg(t.accent).text_color("#ffffff").text_size(11).flex().items_center().justify_center().child("+"))))
       .child(div().w(36).flex_none().text_right().text_color(t.dim).child(String(number)))
       .child(div().w(10).flex_none())
-      .child(div().flex_1().min_w(0).truncate().child(text));
+      .child(div().flex_1().min_w(0).truncate().relative().cursor_text()
+        .children(this.marks(index, text.length, t).map((m) => div().absolute().top(0).bottom(0).left(m.start * this.charWidth)
+          .w(Math.max(m.end - m.start, 0.5) * this.charWidth).bg(m.color).when(Boolean(m.border), (e) => e.border_1().border_color(m.border))))
+        .child(text));
   }
+
+  // What is drawn behind a line's text: find matches, then the text selection, which takes a
+  // little more past the text's end when it goes on to the next line.
+  marks(index, length, t) {
+    const marks = (this.matchRows.get(index) ?? []).map((m) => m === this.matches[this.match]
+      ? { start: m.start, end: m.end, color: t.ansi3 + "88", border: t.ansi3 } : { start: m.start, end: m.end, color: t.ansi3 + "40" });
+    const range = this.range;
+    if (range && index >= range.from.index && index <= range.to.index) {
+      const start = index === range.from.index ? range.from.col : 0, end = index === range.to.index ? range.to.col : length + 0.5;
+      if (end > start) marks.push({ start, end, color: t.selection });
+    }
+    return marks;
+  }
+}
+
+function textButton(id, label, t, onClick) {
+  return div().id(`review-${id}`).size(24).flex_none().flex().items_center().justify_center().rounded(6).cursor_pointer().text_size(12)
+    .text_color(t.foreground).hover((s) => s.bg(t.hover))
+    .on_click((_e, cx) => onClick(cx))
+    .child(label);
 }
 
 // Fixed-width buttons in a row, drawn without handlers: `buttonAt` finds them by the same widths.
@@ -618,5 +803,15 @@ function gapButtons(hidden, between) {
   return [all, button("down", `+${GAP.step} ↓`), ...(between ? [button("up", `+${GAP.step} ↑`)] : [])];
 }
 
+// The word around column `col`, as [start, end].
+function wordAt(text, col) {
+  const word = /[\w$]/;
+  let start = col, end = col;
+  while (start > 0 && word.test(text[start - 1])) start--;
+  while (end < text.length && word.test(text[end])) end++;
+  return start === end ? [col, Math.min(col + 1, text.length)] : [start, end];
+}
+
+const monoFont = () => settings().font_family ?? "JetBrains Mono";
 const commentSize = (c) => COMMENT_HEAD + COMMENT_LINE * Math.min(COMMENT_LINES, c.body.split("\n").length) + COMMENT_PAD + 4;
 const selection = (view) => `${view.scope}:${view.commit ?? ""}:${view.base ?? ""}`;

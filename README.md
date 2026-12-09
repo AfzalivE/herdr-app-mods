@@ -13,6 +13,8 @@ The chosen scope is remembered. To compare with another branch, click the base i
 
 The panel lists the files. Clicking a file (or **Review**) shows the diff in a review pane split to the right of the focused terminal. If the tab already has a review pane, the click scrolls it to that file. The review pane shows every file's diff in one list; click a file header to fold it. Between hunks, **+N more lines** shows the unchanged lines; for longer gaps, **+10 ↓** and **+10 ↑** show 10 more under the hunk above or over the hunk below. A row after the last hunk opens the rest of the file. The panel highlights the file at the top of the review pane.
 
+Drag over a line's text to select it; double-click selects a word, triple-click the line, and Shift-click moves the end of the selection. **Cmd-C** copies the selected lines, **Cmd-A** selects every line shown. **Cmd-F** opens a find bar under the title (with the selected text, when it is on one line): it finds text in the lines shown, ignoring case. **Enter** and **Shift-Enter** (or **Cmd-G** and **Cmd-Shift-G**) go to the next and previous match, and **Esc** closes it. Folded files are not searched.
+
 In the review pane, click the **+** on a line number, or drag from it over a range, to open a comment box under the lines. Comments show under their last line and are kept until you send them; hover one for its edit and delete buttons. **N Comments** at the bottom lists them by file: click one to scroll to it, or hover it to edit or delete it. **Send to agent** pastes them into the agent of the review pane's tab (else its first terminal) without pressing Enter. It uses the clipboard and puts its old text back after a second.
 
 ## branch-prs
