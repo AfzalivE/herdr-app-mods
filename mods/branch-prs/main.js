@@ -1,14 +1,15 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { spaces, panes, focused, theme, settings, shared, setShared, openOverlay, closeOverlay, props, checking, run } from "herdr";
+import { spaces, panes, focused, theme, settings, layout, shared, setShared, openOverlay, closeOverlay, props, checking, run } from "herdr";
 import { loadStack } from "./prs.js";
 
-// A "PRs N" button for the top bar, beside Changes: the pull requests of the focused terminal's
+// A "PRs N" button at the right end of the top bar: the pull requests of the focused terminal's
 // branch stack. While that stack loads, the button is disabled and shows a spinner. A click opens
 // this mod again as an overlay with the list. The button's copy loads the stack and shares it; the
 // overlay's copy reads it. With no button, the copy narrows its layout block (BLOCK) to nothing.
 const STACK = "branch-prs.stack", POPUP_WIDTH = 380, MOTION = { duration: 180, easing: "ease-out" };
-const BLOCK = "prs", BLOCK_WIDTH = 84;
+// The block is as wide as the button and the space after it, so the top bar's buttons sit evenly.
+const BLOCK = "prs", BLOCK_WIDTH = 84, GAP = 3, EDGE = 10;
 // The popup's state, written by its copy: {open: true, id} while shown, then {open: false, at}.
 // The button asks an open one to close by setting CLOSE to the time.
 const POPUP = "branch-prs.popup", CLOSE = "branch-prs.close";
@@ -37,9 +38,10 @@ class Button {
     const t = theme();
     if (place().id !== this.loaded) this.load(cx);
     const { stack, pending, shown } = this.state();
-    return h_flex().size_full().pr(10).items_center().justify_end().bg(t.chrome).border_b(1).border_color(t.border)
+    return h_flex().size_full().items_center().bg(t.chrome).border_b(1).border_color(t.border)
       .when(shown, (e) => e.child(h_flex().id("branch-prs").h(26).px(8).gap(5).flex_none().items_center().rounded(6)
         .text_size(12).bg(t.chrome)
+        .on_size_change((size) => { this.width = size.width / (Number(settings().zoom) || 1); this.fit(); })
         .when(pending, (e) => e.disabled(true).text_color(t.dim)
           .child(svg("mods/branch-prs/spinner.svg").size(14).flex_none().spin(800))
           .child("PRs"))
@@ -85,13 +87,13 @@ class Button {
     this.fit();
   }
 
-  // Gives the block its width only while the button shows. A zero-width block stays in the layout,
-  // so this copy keeps running and can widen it again.
+  // Fits the block to the button, and to nothing while the button is hidden. A zero-width block
+  // stays in the layout, so this copy keeps running and can widen it again.
   fit() {
-    const { shown } = this.state();
-    if (checking() || shown === this.fitted) return;
-    this.fitted = shown;
-    run("layout.resize", { id: BLOCK, px: shown ? BLOCK_WIDTH : 0 });
+    const px = this.state().shown ? (this.width ? Math.ceil(this.width) + trailingGap() : BLOCK_WIDTH) : 0;
+    if (checking() || px === this.fitted) return;
+    this.fitted = px;
+    run("layout.resize", { id: BLOCK, px });
   }
 }
 
@@ -169,4 +171,19 @@ function place() {
   const on = f?.pane === null ? (f.terminal?.includes("/") ? f.terminal.split("/")[0] : null) : space?.machine ?? null;
   const cwd = pane?.cwd || f?.cwd || space?.folder, branch = pane?.branch ?? null;
   return { id: `${on ?? ""}:${cwd}:${branch}`, cwd, on, branch };
+}
+
+// The space after the button: the tab bar's gap before another shown block, else its edge padding.
+function trailingGap() {
+  const bar = find(layout(), "top-bar")?.children ?? [], at = bar.findIndex((c) => c.id === BLOCK);
+  return at >= 0 && bar.slice(at + 1).some((c) => !c.hidden && c.size?.px !== 0) ? GAP : EDGE;
+}
+
+function find(node, id) {
+  if (node?.id === id) return node;
+  for (const child of node?.children ?? []) {
+    const found = find(child, id);
+    if (found) return found;
+  }
+  return null;
 }
