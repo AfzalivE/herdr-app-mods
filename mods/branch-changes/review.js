@@ -29,7 +29,8 @@ const isLine = (row) => row?.kind === "+" || row?.kind === "-" || row?.kind === 
 // The review pane: every changed file's diff in one list, for the repository in its props.
 // It follows the panel's scope, commit and file picks, and tells the panel which file is at its top.
 // The "+" on a line number (clicked, or dragged over a range) opens a comment box under the lines;
-// comments go to the tab's agent. Dragging over the lines' text selects it for copying, and
+// comments go to the tab's agent. The header of the file at the top stays there while its lines
+// scroll under it. Dragging over the lines' text selects it for copying, and
 // Cmd-F finds text in the lines shown. Cmd-click on a name goes to its definition in the
 // changed files (from Universal Ctags), or lists its references in the review.
 export class Review {
@@ -62,7 +63,7 @@ export class Review {
     this.refresh(cx);
     this.watch(cx);
     cx.timer.every(10000, (cx) => this.refresh(cx));
-    cx.timer.every(200, () => this.trackCurrent());
+    cx.timer.every(200, (cx) => { this.trackCurrent(); this.trackSticky(cx); });
   }
 
   render(cx) {
@@ -74,6 +75,7 @@ export class Review {
     const title = commit ? `${commit.short} ${commit.subject}` : this.scope === "branch" ? (this.base ? `${this.branch} vs ${this.base.ref}` : "Branch") : "Uncommitted changes";
     const empty = this.error || (this.loading && !this.files.length ? "Loading changes…" : "No changes");
     this.range = this.textRange();
+    this.sticky = this.stickyState(); this.stickyShown = stickyKey(this.sticky);
     return v_flex().id("branch-review").size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(13).track_focus(this.handle)
       .on_key_down((e, cx) => this.key(e, cx))
       .on_modifiers_changed((e, cx) => { if (!e.modifiers.platform && this.link) { this.link = null; cx.notify(); } })
@@ -87,6 +89,7 @@ export class Review {
         .on_mouse_move((e, cx) => this.move(e, cx))
         .on_mouse_up("left", (e, cx) => this.lift(e, cx))
         .on_window_mouse_up("left", (_e, cx) => this.release(cx))
+        .on_scroll_wheel((_e, cx) => this.trackSticky(cx))
         .on_size_change((size, cx) => {
           const zoom = Number(settings().zoom) || 1, width = size.width / zoom;
           this.bodyHeight = size.height / zoom;
@@ -101,6 +104,7 @@ export class Review {
           .child(div().w_full().min_w(this.width).h_full().child(v_virtual_list("review-diff", this.rows.length, this.sizes, (i) => this.rows[i].key,
             (range) => this.rows.slice(range.start, range.end).map((row, k) => this.row(row, range.start + k, t))).track_scroll(this.scroll)
             .on_item_click((key, cx) => this.clickItem(key, cx)).size_full())))
+        .when(Boolean(this.sticky), (e) => e.child(this.stickyHeader(t)))
         .child(Scrollbar.vertical("review-diff").viewport_from_layout().absolute().inset_0())
         .child(div().id("review-char-probe").absolute().top(0).left(0).opacity(0).whitespace_nowrap().font_family(monoFont()).text_size(12)
           .on_size_change((size, cx) => {
@@ -305,6 +309,42 @@ export class Review {
     if (shared(name) !== path) setShared(name, path);
   }
 
+  // The header of the file whose rows are at the top of the list, as {index, push}: its row, and
+  // how far the next file's header pushes it up. Null over comments on files no longer changed.
+  stickyState() {
+    if (!this.rows.length) return null;
+    const fi = this.rows[this.rowAt(0)].fi, file = this.files[fi];
+    if (!file) return null;
+    const next = this.files[fi + 1], below = next ? this.tops[this.keyIndex.get(`f:${next.path}`)] - this.scroll.offset().y : Infinity;
+    return { index: this.keyIndex.get(`f:${file.path}`), push: Math.max(0, Math.round(FILE_ROW - below)) };
+  }
+
+  // Redraws when scrolling changed the sticky header. Scrolling does not render the view itself.
+  trackSticky(cx) {
+    if (stickyKey(this.stickyState()) !== this.stickyShown) cx.notify();
+  }
+
+  // The sticky header, over the list's top. A click on it folds its file like one on the header in
+  // the list, then shows the folded header at the top.
+  stickyHeader(t) {
+    const { index, push } = this.sticky, row = this.rows[index], path = row.file.path;
+    return div().id("review-sticky").absolute().top(0).left(0).right(0).h(FILE_ROW - push).overflow_hidden()
+      .on_mouse_down("left", (_e, cx) => {
+        cx.stop_propagation();
+        this.stickyPressed = path; this.handle.focus();
+        if (this.text) { this.text = null; cx.notify(); }
+      })
+      .on_mouse_up("left", (_e, cx) => {
+        if (this.stickyPressed !== path) return;
+        cx.stop_propagation();
+        this.stickyPressed = null;
+        this.toggle(path, cx);
+        const at = this.keyIndex.get(`f:${path}`);
+        if (at !== undefined) this.scroll.scroll_to_item(at, "top");
+      })
+      .child(div().absolute().top(-push).left(0).right(0).child(this.fileRow(row, t, "review-sticky-file")));
+  }
+
   // The row at `y` pixels below the top of the list's viewport.
   rowAt(y) {
     const at = this.scroll.offset().y + y + 1;
@@ -318,6 +358,7 @@ export class Review {
     if (!e.local_position || !this.rows.length) return null;
     const zoom = Number(settings().zoom) || 1, y = e.local_position.y / zoom;
     if (y > this.tops[this.tops.length - 1] + this.sizes[this.sizes.length - 1] - this.scroll.offset().y) return null;
+    if (this.sticky && y < FILE_ROW - this.sticky.push) return { index: this.sticky.index, gutter: false };
     return { index: this.rowAt(y), gutter: e.local_position.x / zoom + this.scrollX.offset().x < GUTTER };
   }
 
@@ -325,6 +366,7 @@ export class Review {
   // A press on a row's button only marks it; the button acts when released over it (`lift`).
   press(e, cx) {
     const at = this.pointer(e), kind = at && this.rows[at.index].kind;
+    this.stickyPressed = null;
     if (kind === "composer" || kind === "gap" || kind === "comment") {
       this.pressed = this.rowButton(e, at.index);
       return;
@@ -837,18 +879,7 @@ export class Review {
 
   row(row, index, t) {
     const mono = monoFont();
-    if (row.kind === "file") {
-      const { file } = row, parts = file.path.split("/"), name = parts.pop(), open = !this.collapsed.has(file.path) && !row.limited;
-      return h_flex().id(row.key).w_full().h(FILE_ROW).flex_none().px(10).gap(8).items_center().bg(t.raised).border_t(1).border_b(1).border_color(t.border).cursor_pointer().text_size(13)
-        .child(div().w(12).flex_none().text_color(t.dim).child(open ? "▾" : "▸"))
-        .child(div().w(14).flex_none().text_size(11).text_color(file.status === "A" ? t.ansi2 : file.status === "D" ? t.ansi1 : t.blocked).child(file.status))
-        .child(div().flex_none().font_semibold().child(name))
-        .child(div().min_w(0).truncate().text_size(11).text_color(t.dim).child(file.from ? `← ${file.from}` : parts.join("/")))
-        .child(div().flex_1())
-        .when(row.limited, (e) => e.child(div().flex_none().text_size(11).text_color(t.dim).child("Large diff · click to show")))
-        .when(file.add > 0, (e) => e.child(div().text_size(11).text_color(t.ansi2).child(`+${file.add}`)))
-        .when(file.del > 0, (e) => e.child(div().text_size(11).text_color(t.ansi1).child(`−${file.del}`)));
-    }
+    if (row.kind === "file") return this.fileRow(row, t, row.key);
     if (row.kind === "composer") return this.composerRow(t);
     if (row.kind === "comment") {
       const c = row.comment, lines = c.body.split("\n").slice(0, COMMENT_LINES), hovered = index === this.hoverCard;
@@ -887,6 +918,19 @@ export class Review {
           .w(Math.max(m.end - m.start, 0.5) * this.charWidth).bg(m.color).when(Boolean(m.border), (e) => e.border_1().border_color(m.border))
           .when(Boolean(m.underline), (e) => e.border_b(1).border_color(m.underline))))
         .child(text));
+  }
+
+  fileRow(row, t, id) {
+    const { file } = row, parts = file.path.split("/"), name = parts.pop(), open = !this.collapsed.has(file.path) && !row.limited;
+    return h_flex().id(id).w_full().h(FILE_ROW).flex_none().px(10).gap(8).items_center().bg(t.raised).border_t(1).border_b(1).border_color(t.border).cursor_pointer().text_size(13)
+      .child(div().w(12).flex_none().text_color(t.dim).child(open ? "▾" : "▸"))
+      .child(div().w(14).flex_none().text_size(11).text_color(file.status === "A" ? t.ansi2 : file.status === "D" ? t.ansi1 : t.blocked).child(file.status))
+      .child(div().flex_none().font_semibold().child(name))
+      .child(div().min_w(0).truncate().text_size(11).text_color(t.dim).child(file.from ? `← ${file.from}` : parts.join("/")))
+      .child(div().flex_1())
+      .when(row.limited, (e) => e.child(div().flex_none().text_size(11).text_color(t.dim).child("Large diff · click to show")))
+      .when(file.add > 0, (e) => e.child(div().text_size(11).text_color(t.ansi2).child(`+${file.add}`)))
+      .when(file.del > 0, (e) => e.child(div().text_size(11).text_color(t.ansi1).child(`−${file.del}`)));
   }
 
   // What is drawn behind a line's text: find matches, the text selection, which takes a little
@@ -970,4 +1014,5 @@ function occurrences(text, name) {
 
 const monoFont = () => settings().font_family ?? "JetBrains Mono";
 const commentSize = (c) => COMMENT_HEAD + COMMENT_LINE * Math.min(COMMENT_LINES, c.body.split("\n").length) + COMMENT_PAD + 4;
+const stickyKey = (sticky) => sticky ? `${sticky.index}:${sticky.push}` : "";
 const selection = (view) => `${view.scope}:${view.commit ?? ""}:${view.base ?? ""}`;
