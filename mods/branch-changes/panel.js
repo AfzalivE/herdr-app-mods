@@ -209,15 +209,15 @@ export class Panel {
     if (this.confirming === f.path) {
       return row.border_color(t.ansi1).bg(t.raised)
         .on_mouse_down_out((_e, cx) => { this.confirming = null; cx.notify(); })
-        .child(div().flex_1().min_w(0).truncate().text_size(12).child(f.fresh || f.status === "A" ? `Delete ${name}?` : `Discard changes to ${name}?`))
-        .child(smallButton(`discard-yes-${f.path}`, f.fresh || f.status === "A" ? "Delete" : "Discard", t.ansi1, t, (cx) => this.discard(f, cx)))
+        .child(div().flex_1().min_w(0).truncate().text_size(12).child(f.fresh || f.status === "A" || f.status === "C" ? `Delete ${name}?` : `Discard changes to ${name}?`))
+        .child(smallButton(`discard-yes-${f.path}`, f.fresh || f.status === "A" || f.status === "C" ? "Delete" : "Discard", t.ansi1, t, (cx) => this.discard(f, cx)))
         .child(smallButton(`discard-no-${f.path}`, "Cancel", null, t, (cx) => { this.confirming = null; cx.notify(); }));
     }
     const discardable = this.scope === "uncommitted" && !this.busy, hovered = this.hoverFile === f.path;
     const { icon, color } = fileIcon(name), [letter, tone] = statusMark(f, t);
     // The folder loses its start, not its end, when the row is short: the nearest folders say most.
     const room = Math.floor(((this.listWidth ?? 360) - 12 - 6 - 16 - 8 - name.length * 7.4 - 8 - 14 - 8 - (discardable ? 28 : 0) - 8) / 6.4);
-    const folder = parts.join("/"), shortFolder = folder.length <= room ? folder : room > 2 ? `…${folder.slice(folder.length - room + 1)}` : "";
+    const folder = f.from ? `← ${f.from}` : parts.join("/"), shortFolder = folder.length <= room ? folder : room > 2 ? `…${folder.slice(folder.length - room + 1)}` : "";
     return row.cursor_pointer().border_color(shown ? t.accent : "#00000000")
       .when(shown, (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover)).on_click(() => this.review(f.path))
       .on_hover((on, cx) => { if (on) this.hoverFile = f.path; else if (this.hoverFile === f.path) this.hoverFile = null; cx.notify(); })
@@ -232,12 +232,14 @@ export class Panel {
       .child(div().w(14).flex_none().text_right().font_semibold().text_size(12).text_color(tone).child(letter));
   }
 
-  // Puts a file back as it is in HEAD: a new file is removed (untracked ones deleted), any other is
-  // restored in the index and the working tree.
+  // Puts a file back as it is in HEAD: a new or copied file is removed (untracked ones deleted), a
+  // renamed one goes back to its old path, any other is restored in the index and the working tree.
   discard(f, cx) {
     if (!this.root || this.busy || this.scope !== "uncommitted") return;
     const root = this.root, on = this.on, context = this.context;
-    const args = f.fresh ? ["clean", "-f", "--", f.path] : f.status === "A" ? ["rm", "-f", "--", f.path] : ["restore", "--source=HEAD", "--staged", "--worktree", "--", f.path];
+    const args = f.fresh ? ["clean", "-f", "--", f.path] : f.status === "A" || f.status === "C" ? ["rm", "-f", "--", f.path]
+      : f.status === "R" ? ["restore", "--source=HEAD", "--staged", "--worktree", "--", f.from, f.path]
+      : ["restore", "--source=HEAD", "--staged", "--worktree", "--", f.path];
     this.busy = true; this.confirming = null; this.note = null;
     cx.spawn(async (cx) => {
       try {

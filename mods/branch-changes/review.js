@@ -843,7 +843,7 @@ export class Review {
         .child(div().w(12).flex_none().text_color(t.dim).child(open ? "▾" : "▸"))
         .child(div().w(14).flex_none().text_size(11).text_color(file.status === "A" ? t.ansi2 : file.status === "D" ? t.ansi1 : t.blocked).child(file.status))
         .child(div().flex_none().font_semibold().child(name))
-        .child(div().min_w(0).truncate().text_size(11).text_color(t.dim).child(parts.join("/")))
+        .child(div().min_w(0).truncate().text_size(11).text_color(t.dim).child(file.from ? `← ${file.from}` : parts.join("/")))
         .child(div().flex_1())
         .when(row.limited, (e) => e.child(div().flex_none().text_size(11).text_color(t.dim).child("Large diff · click to show")))
         .when(file.add > 0, (e) => e.child(div().text_size(11).text_color(t.ansi2).child(`+${file.add}`)))

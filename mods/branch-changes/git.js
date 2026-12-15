@@ -48,12 +48,13 @@ export async function loadChanges(root, on, scope, commit, baseRef = null) {
   // One git command shape for every scope; `--` and the paths go after it.
   const args = commit ? ["show", "--format=", "--diff-merges=first-parent", commit]
     : ["diff", scope === "branch" ? base.commit : hasHead ? "HEAD" : EMPTY_TREE];
-  const names = await git([...args, "--name-status", "-z", "--no-renames"]);
+  // Renames and copies follow git's diff.renames; such a file keeps its old path in `from`.
+  const names = await git([...args, "--name-status", "-z"]);
   if (names.code !== 0) throw new Error(names.stderr);
-  const numstat = await git([...args, "--numstat", "-z", "--no-renames"]);
+  const numstat = await git([...args, "--numstat", "-z"]);
   if (numstat.code !== 0) throw new Error(numstat.stderr);
   const stats = parseNumstat(numstat.stdout);
-  const entries = parseNames(names.stdout).map(({ status, path }) => ({ path, status, fresh: false, ...(stats[path] ?? { add: 0, del: 0 }) }));
+  const entries = parseNames(names.stdout).map(({ status, path, from }) => ({ path, from, status, fresh: false, ...(stats[path] ?? { add: 0, del: 0 }) }));
   if (!commit) {
     const untracked = await git(["ls-files", "--others", "--exclude-standard", "-z"]);
     if (untracked.code !== 0) throw new Error(untracked.stderr);
@@ -68,12 +69,12 @@ export async function loadChanges(root, on, scope, commit, baseRef = null) {
 export async function loadDiffs(root, on, args, files) {
   const diffs = {}, wanted = new Set(files.filter((f) => !f.fresh).map((f) => f.path));
   if (wanted.size) {
-    const r = await exec("git", [...READ, ...args, "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames"], { cwd: root, on });
+    const r = await exec("git", [...READ, ...args, "--no-ext-diff", "--no-textconv", "--no-color"], { cwd: root, on });
     if (r.code !== 0) throw new Error(r.stderr);
     for (const { path, lines } of splitFiles(r.stdout)) {
       if (!wanted.has(path)) continue;
       const file = files.find((f) => f.path === path), first = lines.findIndex((l) => l.startsWith("@@"));
-      diffs[path] = first < 0 ? [file.binary ? "Binary file changed" : "No text diff (mode or empty file)"] : clip(lines.slice(first));
+      diffs[path] = first < 0 ? [file.binary ? "Binary file changed" : file.from ? `${file.status === "C" ? "Copied" : "Renamed"} from ${file.from} without changes` : "No text diff (mode or empty file)"] : clip(lines.slice(first));
     }
   }
   for (const [i, file] of files.filter((f) => f.fresh).entries()) {
@@ -119,7 +120,8 @@ async function findBase(git, baseRef) {
   return null;
 }
 
-// Without renames a file's header is `diff --git a/P b/P`, so P is either half.
+// A file's header is `diff --git a/P b/P`, so P is either half; a renamed or copied file's new
+// path comes from its `rename to` or `copy to` line instead.
 function splitFiles(out) {
   const files = [];
   let current = null;
@@ -128,7 +130,11 @@ function splitFiles(out) {
       const rest = line.slice(11), half = rest.slice(0, (rest.length - 1) / 2);
       current = { path: half.replace(/^"?a\//, "").replace(/"$/, ""), lines: [] };
       files.push(current);
-    } else if (current) current.lines.push(line);
+    } else if (current) {
+      const moved = !current.lines.some((l) => l.startsWith("@@")) && /^(rename|copy) to (.*)$/.exec(line);
+      if (moved) current.path = moved[2].replace(/^"(.*)"$/, "$1");
+      current.lines.push(line);
+    }
   }
   return files;
 }
@@ -141,18 +147,28 @@ function clip(lines) {
 
 const countLines = (text) => text ? text.split("\n").length - Number(text.endsWith("\n")) : 0;
 
-// `--name-status -z` without renames: status, path, status, path, ...
+// `--name-status -z`: status, path, ...; a rename or copy (R100, C75) has its old path, then its new one.
 function parseNames(out) {
   const parts = out.split("\0"), names = [];
-  for (let i = 0; i + 1 < parts.length; i += 2) if (parts[i]) names.push({ status: parts[i][0], path: parts[i + 1] });
+  for (let i = 0; i + 1 < parts.length;) {
+    const status = parts[i][0];
+    if (!status) { i++; continue; }
+    if (status === "R" || status === "C") { names.push({ status, from: parts[i + 1], path: parts[i + 2] }); i += 3; }
+    else { names.push({ status, path: parts[i + 1] }); i += 2; }
+  }
   return names;
 }
 
+// `--numstat -z`: `add\tdel\tpath`; a rename or copy has `add\tdel\t` with an empty path, then its old
+// and new paths as their own fields.
 function parseNumstat(out) {
-  const stats = {};
-  for (const entry of out.split("\0")) {
-    const [a, d, ...parts] = entry.split("\t");
-    if (parts.length) stats[parts.join("\t")] = { add: Number(a) || 0, del: Number(d) || 0, binary: a === "-" };
+  const stats = {}, parts = out.split("\0");
+  for (let i = 0; i < parts.length; i++) {
+    const [a, d, ...rest] = parts[i].split("\t");
+    if (!rest.length) continue;
+    let path = rest.join("\t");
+    if (!path) { path = parts[i + 2]; i += 2; }
+    stats[path] = { add: Number(a) || 0, del: Number(d) || 0, binary: a === "-" };
   }
   return stats;
 }
