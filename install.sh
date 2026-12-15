@@ -1,7 +1,7 @@
 #!/bin/sh
 # Links the mods into the Herdr app and switches to a clone of the `main` layout whose Changes
 # panel shows `branch-changes` instead of the shipped `changes` mod, with `open-in` and
-# `branch-prs` at the right end of the top bar.
+# `branch-prs` at the right end of the top bar, and `open-html` handling Cmd-clicked HTML files.
 set -eu
 
 repo=$(cd "$(dirname "$0")" && pwd)
@@ -56,6 +56,10 @@ open_in = open_in[0] if open_in else {"id": "open-in", "type": "block", "content
 if open_in in bar["children"]:
     bar["children"].remove(open_in)
 bar["children"].insert(bar["children"].index(find(bar, "prs")[0]), open_in)
+
+link_handlers = layout.setdefault("link_handlers", [])
+if "open-html" not in link_handlers:
+    link_handlers.append("open-html")
 
 with open(path, "w") as f:
     json.dump(layout, f, indent=2)

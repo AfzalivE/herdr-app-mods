@@ -37,13 +37,17 @@ The apps are kept in `~/.config/herdr-app/open-in.json`, which you can also edit
 { "apps": [{ "name": "Zed", "command": "zed --existing", "icon": "/Applications/Zed.app" }] }
 ```
 
+## open-html
+
+**Cmd-click** on an HTML file in a terminal (`.html` or `.htm`) opens it in the default browser, even when another app (an editor) is the default for HTML files. It handles plain paths (`/Users/me/report.html`) and `file://` URLs. Files in a terminal on another machine, and paths that do not resolve to a local file, go to Herdr's usual opener. The mod has no view, only `link.js`.
+
 ## Install
 
 ```sh
 ./install.sh
 ```
 
-It checks each mod, symlinks it into `~/.config/herdr-app/mods/`, clones the shipped `main` layout as `main-branch-changes`, points its `changes` panel block at `branch-changes`, puts `open-in` and `branch-prs` blocks at the right end of the top bar, and switches to it. The tab bar's **Changes** button then opens this mod.
+It checks each mod, symlinks it into `~/.config/herdr-app/mods/`, clones the shipped `main` layout as `main-branch-changes`, points its `changes` panel block at `branch-changes`, puts `open-in` and `branch-prs` blocks at the right end of the top bar, adds `open-html` to its `link_handlers`, and switches to it. The tab bar's **Changes** button then opens this mod.
 
 `ctrl-shift-l` switches layouts; `herdr-app do layout.switch '{"name":"main"}'` goes back to the shipped one. The clone does not get Herdr's future changes to `main`.
 
