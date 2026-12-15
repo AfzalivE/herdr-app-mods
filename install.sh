@@ -1,7 +1,7 @@
 #!/bin/sh
 # Links the mods into the Herdr app and switches to a clone of the `main` layout whose Changes
-# panel shows `branch-changes` instead of the shipped `changes` mod, with `branch-prs` beside the
-# top bar's Changes button.
+# panel shows `branch-changes` instead of the shipped `changes` mod, with `open-in` and
+# `branch-prs` at the right end of the top bar.
 set -eu
 
 repo=$(cd "$(dirname "$0")" && pwd)
@@ -43,7 +43,7 @@ def need(id):
 
 need("changes")[0]["content"] = {"mod": "branch-changes"}
 
-# The top bar becomes a row: the shipped tab bar, then the PRs button at its right end.
+# The top bar becomes a row: the shipped tab bar, then the Open in and PRs buttons at its right end.
 tabs, bar = need("tabs")
 if bar.get("id") != "top-bar":
     row = {"id": "top-bar", "type": "row", "size": tabs.pop("size", {"px": 42}), "children": [tabs]}
@@ -51,6 +51,11 @@ if bar.get("id") != "top-bar":
     bar = row
 if not find(bar, "prs"):
     bar["children"].append({"id": "prs", "type": "block", "content": {"mod": "branch-prs"}, "size": {"px": 84}, "window_drag": True})
+open_in = find(bar, "open-in")
+open_in = open_in[0] if open_in else {"id": "open-in", "type": "block", "content": {"mod": "open-in"}, "size": {"px": 96}, "window_drag": True}
+if open_in in bar["children"]:
+    bar["children"].remove(open_in)
+bar["children"].insert(bar["children"].index(find(bar, "prs")[0]), open_in)
 
 with open(path, "w") as f:
     json.dump(layout, f, indent=2)

@@ -1,0 +1,8 @@
+{
+  "place": "none",
+  "title": "Open in",
+  "palette": [
+    { "title": "Open in…", "command": "open-in.show", "words": "worktree folder app editor finder" },
+    { "title": "Open in: Customize apps…", "command": "open-in.customize", "words": "worktree folder app editor" }
+  ]
+}

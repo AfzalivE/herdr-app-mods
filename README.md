@@ -21,7 +21,21 @@ In the review pane, click the **+** on a line number, or drag from it over a ran
 
 ## branch-prs
 
-**PRs N** in the top bar, beside **Changes**, lists the pull requests of the focused terminal's branch stack, from `gh`: the PRs of the branches it is based on, down to the default branch, its own, and the PRs based on it. Click one to open it in the browser. When `gh` is not on Herdr's PATH (mise, asdf), it is found through your login shell.
+**PRs N**, at the right end of the top bar, lists the pull requests of the focused terminal's branch stack, from `gh`: the PRs of the branches it is based on, down to the default branch, its own, and the PRs based on it. Click one to open it in the browser. When `gh` is not on Herdr's PATH (mise, asdf), it is found through your login shell.
+
+## open-in
+
+**Open in** in the top bar, left of **PRs**, opens the focused terminal's worktree (the Git checkout that holds its folder, else the folder) in another app: one you added, or **Finder**. Arrows and **Enter** pick one from the keyboard. The button hides for a terminal on another machine, since the apps run on this one. The command palette has **Open in…** and **Open in: Customize apps…**.
+
+**Customize apps…** lists the apps, with buttons to edit and delete them. **Add app** asks for a name and a command, and suggests the installed apps that match the name (`open -a "Android Studio"`). Each command gets the worktree's folder as its last argument: `zed --existing` runs `zed --existing <folder>`. Commands run in `/bin/sh` with your login shell's PATH, so tools from mise or `~/.bin` are found; aliases and shell functions are not. An app that exits with an error within a second shows its error.
+
+Each app shows its icon. It comes from the app that `open -a` names, else the app that holds the command's program (`zed` links into `Zed.app`), else the installed app of the same name. In the app's form, **Choose…** picks another icon, from an app or an image file, and **Automatic** goes back to the found one. The icons are drawn into `~/.config/herdr-app/open-in/icons/`, and drawn again when their file changes.
+
+The apps are kept in `~/.config/herdr-app/open-in.json`, which you can also edit. `icon` is optional:
+
+```json
+{ "apps": [{ "name": "Zed", "command": "zed --existing", "icon": "/Applications/Zed.app" }] }
+```
 
 ## Install
 
@@ -29,7 +43,7 @@ In the review pane, click the **+** on a line number, or drag from it over a ran
 ./install.sh
 ```
 
-It checks each mod, symlinks it into `~/.config/herdr-app/mods/`, clones the shipped `main` layout as `main-branch-changes`, points its `changes` panel block at `branch-changes`, puts a `branch-prs` block at the right end of the top bar, and switches to it. The tab bar's **Changes** button then opens this mod.
+It checks each mod, symlinks it into `~/.config/herdr-app/mods/`, clones the shipped `main` layout as `main-branch-changes`, points its `changes` panel block at `branch-changes`, puts `open-in` and `branch-prs` blocks at the right end of the top bar, and switches to it. The tab bar's **Changes** button then opens this mod.
 
 `ctrl-shift-l` switches layouts; `herdr-app do layout.switch '{"name":"main"}'` goes back to the shipped one. The clone does not get Herdr's future changes to `main`.
 
