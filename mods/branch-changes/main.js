@@ -12,4 +12,6 @@ export default class BranchChanges extends View {
   }
 
   render(cx) { return this.view.render(cx); }
+
+  close(cx) { this.view.close?.(cx); }
 }

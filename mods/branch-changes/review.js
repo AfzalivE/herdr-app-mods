@@ -1,10 +1,11 @@
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, v_virtual_list, VirtualListScrollHandle, ScrollHandle, TextareaState, Textarea, InputState, Input } from "gpui-base";
 import { watchFolder, theme, settings, shared, setShared, checking } from "herdr";
-import { loadChanges, loadDiffs, loadSource, viewKey, currentKey } from "./git.js";
+import { loadChanges, loadDiffs, loadSource, viewKey, currentKey, viewedKey, markKey, selection } from "./git.js";
 import { loadComments, saveComments, target, format, pasteToAgent } from "./comments.js";
 import { dismissed, justDismissed } from "./popup.js";
 import { loadTags } from "./tags.js";
+import { loadViewed, saveViewed, viewedId } from "./viewed.js";
 
 // The list takes at most 10,000 rows; files past this many stay folded until clicked.
 const MAX_ROWS = 9800;
@@ -24,13 +25,16 @@ const BOX_BUTTONS = [{ id: "save", label: "Save", hint: "↵", w: 70 }, { id: "c
 // A comment card's edit and delete icons, at its top right while the pointer is on it.
 const CARD = { left: 12, max: 720, inset: 8, top: COMMENT_PAD / 2 + 1, icon: 22 };
 const CARD_BUTTONS = [{ id: "edit", w: CARD.icon }, { id: "delete", w: CARD.icon }];
+// A file header's Viewed checkbox, at its right end, inside the header's 10px padding.
+const VIEWED = { w: 72, right: 10 };
 const isLine = (row) => row?.kind === "+" || row?.kind === "-" || row?.kind === " ";
 
 // The review pane: every changed file's diff in one list, for the repository in its props.
 // It follows the panel's scope, commit and file picks, and tells the panel which file is at its top.
 // The "+" on a line number (clicked, or dragged over a range) opens a comment box under the lines;
 // comments go to the tab's agent. The header of the file at the top stays there while its lines
-// scroll under it. Dragging over the lines' text selects it for copying, and
+// scroll under it. Its Viewed checkbox folds a file until its diff changes. Dragging over the
+// lines' text selects it for copying, and
 // Cmd-F finds text in the lines shown. Cmd-click on a name goes to its definition in the
 // changed files (from Universal Ctags), or lists its references in the review.
 export class Review {
@@ -45,6 +49,11 @@ export class Review {
     // Unchanged lines shown between hunks, by path: the diff they apply to and {top, bottom} per gap.
     // The new side of each file whose gaps were opened, as lines (null: unreadable).
     this.expanded = new Map(); this.sources = new Map();
+    // The ids of the files marked viewed (see viewed.js), each shown file's id by path, and the ids
+    // already folded for being viewed, so a viewed file opened by hand stays open.
+    this.viewed = loadViewed(this.root, this.on); this.viewIds = new Map(); this.viewFolded = new Set();
+    // The last viewed state told to the panel, and its last request to mark a file, already done.
+    this.published = null; this.marked = shared(markKey(this.root, this.on))?.n;
     // Files folded only for the row limit (`limited`), and those clicked open anyway, latest first.
     this.limited = new Set(); this.wanted = [];
     // The text selection, {anchor, head}, each {key, col}: a row and a character in its text.
@@ -70,7 +79,9 @@ export class Review {
     const t = theme(), view = this.view();
     if (selection(view) !== this.selection) this.refresh(cx);
     this.jump(view);
+    this.applyMark(cx);
     const add = this.files.reduce((n, f) => n + f.add, 0), del = this.files.reduce((n, f) => n + f.del, 0);
+    const viewedCount = this.files.filter((f) => this.isViewed(f.path)).length;
     const commit = this.commits?.find((c) => c.hash === this.commit);
     const title = commit ? `${commit.short} ${commit.subject}` : this.scope === "branch" ? (this.base ? `${this.branch} vs ${this.base.ref}` : "Branch") : "Uncommitted changes";
     const empty = this.error || (this.loading && !this.files.length ? "Loading changes…" : "No changes");
@@ -81,7 +92,8 @@ export class Review {
       .on_modifiers_changed((e, cx) => { if (!e.modifiers.platform && this.link) { this.link = null; cx.notify(); } })
       .child(h_flex().h(36).flex_none().px(12).gap(8).items_center().border_b(1).border_color(t.border)
         .child(div().flex_1().min_w(0).truncate().font_semibold().child(title))
-        .child(div().px(5).py(1).rounded(4).border_1().border_color(t.border).text_size(10).text_color(t.muted).child(`${this.files.length} files`))
+        .child(div().px(5).py(1).rounded(4).border_1().border_color(t.border).text_size(10).text_color(t.muted)
+          .child(viewedCount ? `${viewedCount}/${this.files.length} viewed` : `${this.files.length} files`))
         .child(div().text_size(11).text_color(t.ansi2).child(`+${add}`)).child(div().text_size(11).text_color(t.ansi1).child(`−${del}`)))
       .when(this.finding, (e) => e.child(this.findBar(t)))
       .child(div().id("review-body").flex_1().min_h(0).relative()
@@ -118,6 +130,9 @@ export class Review {
       .when(this.comments.length > 0 || Boolean(this.note), (e) => e.child(this.commentBar(t)));
   }
 
+  // The panel is told nothing is viewed once no review pane shows it.
+  close() { setShared(viewedKey(this.root, this.on), null); }
+
   view() { return shared(viewKey(this.root, this.on)) ?? { scope: "uncommitted", commit: null, jump: null }; }
 
   watch(cx) {
@@ -130,7 +145,7 @@ export class Review {
   refresh(cx) {
     if (this.loading) { this.again = true; return; }
     const view = this.view(), current = selection(view);
-    if (current !== this.selection) { this.files = []; this.diffs = {}; this.collapsed.clear(); this.selected = null; this.build(); }
+    if (current !== this.selection) { this.files = []; this.diffs = {}; this.collapsed.clear(); this.viewFolded.clear(); this.viewIds = new Map(); this.selected = null; this.build(); }
     this.selection = current; this.scope = view.scope; this.loading = true; this.again = false;
     cx.spawn(async (cx) => {
       try {
@@ -138,15 +153,61 @@ export class Review {
         const diffs = changes.args ? await loadDiffs(this.root, this.on, changes.args, changes.files) : {};
         if (this.selection !== current) return;
         Object.assign(this, { branch: changes.branch, base: changes.base, commits: changes.commits, commit: changes.commit, files: changes.files, diffs, error: changes.error });
+        this.foldViewed();
       } catch (e) { if (this.selection === current) this.error = String(e); }
       finally {
         this.loading = false;
-        if (this.selection === current) this.build();
+        if (this.selection === current) { this.build(); this.publishViewed(); }
         if (this.again || selection(this.view()) !== this.selection) this.refresh(cx);
         cx.notify();
       }
     });
     cx.notify();
+  }
+
+  // Folds the files marked viewed, once per diff, after their diffs load.
+  foldViewed() {
+    this.viewIds = new Map(this.files.filter((f) => this.diffs[f.path]).map((f) => [f.path, viewedId(f, this.diffs[f.path])]));
+    for (const [path, id] of this.viewIds) {
+      if (this.viewed.has(id) && !this.viewFolded.has(id)) { this.collapsed.add(path); this.viewFolded.add(id); }
+    }
+  }
+
+  isViewed(path) { return this.viewed.has(this.viewIds.get(path)); }
+
+  // Marks a file viewed and folds it, or unmarks and opens it. From the sticky header, the folded
+  // header then shows at the top.
+  setViewed(path, viewed, cx, top = false) {
+    const id = this.viewIds.get(path);
+    if (!id) return;
+    this.viewed.delete(id);
+    if (viewed) { this.viewed.add(id); this.viewFolded.add(id); this.collapsed.add(path); this.wanted = this.wanted.filter((p) => p !== path); }
+    else this.unfold(path);
+    saveViewed(this.root, this.on, this.viewed);
+    this.publishViewed();
+    this.selected = null;
+    this.build();
+    const at = this.keyIndex.get(`f:${path}`);
+    if (top && at !== undefined) this.scroll.scroll_to_item(at, "top");
+    cx.notify();
+  }
+
+  // Tells the panel which of the shown files are viewed, when that changed.
+  publishViewed() {
+    const state = { selection: this.selection, files: Object.fromEntries([...this.viewIds.keys()].map((path) => [path, this.isViewed(path)])) };
+    const text = JSON.stringify(state);
+    if (text === this.published) return;
+    this.published = text;
+    setShared(viewedKey(this.root, this.on), state);
+  }
+
+  // Marks a file as the panel asked, once per request, when the request is for these changes.
+  // Called from render, so the change runs after it.
+  applyMark(cx) {
+    const mark = shared(markKey(this.root, this.on));
+    if (!mark || mark.n === this.marked) return;
+    this.marked = mark.n;
+    if (mark.selection === this.selection) cx.spawn(async (cx) => this.setViewed(mark.path, mark.viewed, cx));
   }
 
   // Flattens the files into list rows: a header per file, its hunks with the count of unchanged
@@ -324,20 +385,23 @@ export class Review {
     if (stickyKey(this.stickyState()) !== this.stickyShown) cx.notify();
   }
 
-  // The sticky header, over the list's top. A click on it folds its file like one on the header in
-  // the list, then shows the folded header at the top.
+  // The sticky header, over the list's top. A click on it folds its file, or on its checkbox marks
+  // it viewed, like one on the header in the list, then shows the folded header at the top.
   stickyHeader(t) {
     const { index, push } = this.sticky, row = this.rows[index], path = row.file.path;
+    const part = (e) => `${path}/${this.onViewed(e, true) ? "viewed" : "header"}`;
     return div().id("review-sticky").absolute().top(0).left(0).right(0).h(FILE_ROW - push).overflow_hidden()
-      .on_mouse_down("left", (_e, cx) => {
+      .on_mouse_down("left", (e, cx) => {
         cx.stop_propagation();
-        this.stickyPressed = path; this.handle.focus();
+        this.stickyPressed = part(e); this.handle.focus();
         if (this.text) { this.text = null; cx.notify(); }
       })
-      .on_mouse_up("left", (_e, cx) => {
-        if (this.stickyPressed !== path) return;
+      .on_mouse_up("left", (e, cx) => {
+        const pressed = this.stickyPressed;
+        if (pressed !== part(e)) return;
         cx.stop_propagation();
         this.stickyPressed = null;
+        if (pressed.endsWith("/viewed")) return this.setViewed(path, !this.isViewed(path), cx, true);
         this.toggle(path, cx);
         const at = this.keyIndex.get(`f:${path}`);
         if (at !== undefined) this.scroll.scroll_to_item(at, "top");
@@ -358,7 +422,7 @@ export class Review {
     if (!e.local_position || !this.rows.length) return null;
     const zoom = Number(settings().zoom) || 1, y = e.local_position.y / zoom;
     if (y > this.tops[this.tops.length - 1] + this.sizes[this.sizes.length - 1] - this.scroll.offset().y) return null;
-    if (this.sticky && y < FILE_ROW - this.sticky.push) return { index: this.sticky.index, gutter: false };
+    if (this.sticky && y < FILE_ROW - this.sticky.push) return { index: this.sticky.index, gutter: false, sticky: true };
     return { index: this.rowAt(y), gutter: e.local_position.x / zoom + this.scrollX.offset().x < GUTTER };
   }
 
@@ -366,7 +430,11 @@ export class Review {
   // A press on a row's button only marks it; the button acts when released over it (`lift`).
   press(e, cx) {
     const at = this.pointer(e), kind = at && this.rows[at.index].kind;
-    this.stickyPressed = null;
+    this.stickyPressed = null; this.viewedPress = null;
+    if (kind === "file") {
+      this.pressed = this.rowButton(e, at.index);
+      if (this.pressed) this.viewedPress = this.pressed.key;
+    }
     if (kind === "composer" || kind === "gap" || kind === "comment") {
       this.pressed = this.rowButton(e, at.index);
       return;
@@ -415,7 +483,7 @@ export class Review {
       return;
     }
     const card = at && this.rows[at.index].kind === "comment" ? at.index : null;
-    const under = at && this.rowButton(e, at.index), button = under ? `${under.key}/${under.id}` : null;
+    const under = at && this.rowButton(e, at.index, at.sticky), button = under ? `${under.key}/${under.id}` : null;
     const link = e.modifiers.platform && index !== null && !at.gutter ? this.nameAt(index, this.column(e, index)) : null;
     const linkChanged = link?.index !== this.link?.index || link?.start !== this.link?.start;
     if (index !== this.hover || card !== this.hoverCard || button !== this.hoverButton || linkChanged) {
@@ -435,7 +503,7 @@ export class Review {
     const pressed = this.pressed, at = this.pointer(e);
     this.pressed = null;
     if (!pressed || !at) return;
-    const button = this.rowButton(e, at.index);
+    const button = this.rowButton(e, at.index, at.sticky);
     if (button?.key === pressed.key && button.id === pressed.id) button.act(cx);
   }
 
@@ -447,9 +515,13 @@ export class Review {
     return rowKey === key ? id : null;
   }
 
-  rowButton(e, index) {
+  rowButton(e, index, sticky = false) {
     const row = this.rows[index];
     const found = (id, act) => id ? { key: row.key, id, act } : null;
+    if (row.kind === "file") {
+      const path = row.file.path;
+      return found(this.viewIds.has(path) && this.onViewed(e, sticky) ? "viewed" : null, (cx) => this.setViewed(path, !this.isViewed(path), cx));
+    }
     if (row.kind === "composer") {
       const id = this.buttonAt(e, index, BOX.card + BOX.inset, BOX.buttonsTop, BOX.buttonsHeight, this.boxButtons());
       return found(id, (cx) => id === "save" ? this.saveComment(cx) : id === "cancel" ? this.cancelComment(cx) : this.deleteComment(cx));
@@ -464,6 +536,14 @@ export class Review {
       return found(id, (cx) => this.expand(row, id, cx));
     }
     return null;
+  }
+
+  // Whether the pointer is on a file header's Viewed checkbox. A header's contents span the pane;
+  // one in the list scrolls sideways with the diff.
+  onViewed(e, sticky) {
+    const x = e.local_position.x / (Number(settings().zoom) || 1);
+    const right = this.bodyWidth - (sticky ? 0 : this.scrollX.offset().x) - VIEWED.right;
+    return x >= right - VIEWED.w && x < right;
   }
 
   cardWidth() { return Math.max(240, Math.min(CARD.max, this.bodyWidth - 2 * CARD.left)); }
@@ -483,8 +563,9 @@ export class Review {
 
   boxButtons() { return BOX_BUTTONS.filter((b) => b.id !== "delete" || this.editing?.id); }
 
+  // A click on a file header folds it, unless it was on the Viewed checkbox, which acts on release.
   clickItem(key, cx) {
-    if (key.startsWith("f:")) this.toggle(key.slice(2), cx);
+    if (key.startsWith("f:") && key !== this.viewedPress) this.toggle(key.slice(2), cx);
   }
 
   // Cmd-F finds, Cmd-G and Cmd-Shift-G step through the matches. Cmd-C and Cmd-A copy and select
@@ -922,15 +1003,28 @@ export class Review {
 
   fileRow(row, t, id) {
     const { file } = row, parts = file.path.split("/"), name = parts.pop(), open = !this.collapsed.has(file.path) && !row.limited;
-    return h_flex().id(id).w_full().h(FILE_ROW).flex_none().px(10).gap(8).items_center().bg(t.raised).border_t(1).border_b(1).border_color(t.border).cursor_pointer().text_size(13)
-      .child(div().w(12).flex_none().text_color(t.dim).child(open ? "▾" : "▸"))
-      .child(div().w(14).flex_none().text_size(11).text_color(file.status === "A" ? t.ansi2 : file.status === "D" ? t.ansi1 : t.blocked).child(file.status))
-      .child(div().flex_none().font_semibold().child(name))
-      .child(div().min_w(0).truncate().text_size(11).text_color(t.dim).child(file.from ? `← ${file.from}` : parts.join("/")))
-      .child(div().flex_1())
-      .when(row.limited, (e) => e.child(div().flex_none().text_size(11).text_color(t.dim).child("Large diff · click to show")))
-      .when(file.add > 0, (e) => e.child(div().text_size(11).text_color(t.ansi2).child(`+${file.add}`)))
-      .when(file.del > 0, (e) => e.child(div().text_size(11).text_color(t.ansi1).child(`−${file.del}`)));
+    // The background spans the diff's width; the contents span the pane's, so the counts and
+    // the Viewed box stay in view when long lines make the diff wider than the pane.
+    return div().id(id).w_full().h(FILE_ROW).flex_none().bg(t.raised).border_t(1).border_b(1).border_color(t.border).cursor_pointer()
+      .child(h_flex().w(this.bodyWidth).h_full().px(10).gap(8).items_center().text_size(13)
+        .child(div().w(12).flex_none().text_color(t.dim).child(open ? "▾" : "▸"))
+        .child(div().w(14).flex_none().text_size(11).text_color(file.status === "A" ? t.ansi2 : file.status === "D" ? t.ansi1 : t.blocked).child(file.status))
+        .child(div().flex_none().font_semibold().child(name))
+        .child(div().min_w(0).truncate().text_size(11).text_color(t.dim).child(file.from ? `← ${file.from}` : parts.join("/")))
+        .child(div().flex_1())
+        .when(row.limited, (e) => e.child(div().flex_none().text_size(11).text_color(t.dim).child("Large diff · click to show")))
+        .when(file.add > 0, (e) => e.child(div().text_size(11).text_color(t.ansi2).child(`+${file.add}`)))
+        .when(file.del > 0, (e) => e.child(div().text_size(11).text_color(t.ansi1).child(`−${file.del}`)))
+        .when(this.viewIds.has(file.path), (e) => e.child(this.viewedBox(this.isViewed(file.path), this.hovered(row.key) === "viewed", t))));
+  }
+
+  // Drawn without handlers: `onViewed` finds it by its width.
+  viewedBox(viewed, over, t) {
+    return h_flex().w(VIEWED.w).h(22).flex_none().px(6).gap(6).items_center().rounded(5).text_size(11)
+      .bg(over ? t.hover : "#00000000").text_color(viewed || over ? t.foreground : t.dim)
+      .child(div().size(14).flex_none().flex().items_center().justify_center().rounded(3).border_1().text_size(10)
+        .border_color(viewed ? t.accent : t.input).bg(viewed ? t.accent : "#00000000").text_color(t.accent_foreground).child(viewed ? "✓" : ""))
+      .child("Viewed");
   }
 
   // What is drawn behind a line's text: find matches, the text selection, which takes a little
@@ -1015,4 +1109,3 @@ function occurrences(text, name) {
 const monoFont = () => settings().font_family ?? "JetBrains Mono";
 const commentSize = (c) => COMMENT_HEAD + COMMENT_LINE * Math.min(COMMENT_LINES, c.body.split("\n").length) + COMMENT_PAD + 4;
 const stickyKey = (sticky) => sticky ? `${sticky.index}:${sticky.push}` : "";
-const selection = (view) => `${view.scope}:${view.commit ?? ""}:${view.base ?? ""}`;

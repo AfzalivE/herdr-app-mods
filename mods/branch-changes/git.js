@@ -11,6 +11,12 @@ const LINE_LIMIT = 1500, UNTRACKED_LIMIT = 300;
 // base and last file pick ({path, n}), and the file the review pane shows at its top.
 export const viewKey = (root, on) => `branch-changes.view:${on ?? ""}:${root}`;
 export const currentKey = (root, on) => `branch-changes.current:${on ?? ""}:${root}`;
+// The review pane's viewed files ({selection, files: {path: viewed}}), and the panel's requests
+// to mark one ({selection, path, viewed, n}).
+export const viewedKey = (root, on) => `branch-changes.viewed:${on ?? ""}:${root}`;
+export const markKey = (root, on) => `branch-changes.mark:${on ?? ""}:${root}`;
+// Which changes a view shows: its scope, commit and base.
+export const selection = (view) => `${view.scope}:${view.commit ?? ""}:${view.base ?? ""}`;
 // The base a repository's Branch scope compares with, when someone chose one (this mod's storage).
 export const baseKey = (root, on) => `base:${on ?? ""}:${root}`;
 

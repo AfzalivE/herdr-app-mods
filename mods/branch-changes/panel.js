@@ -3,10 +3,11 @@ import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { spaces, panes, focused, exec, watchFolder, theme, settings, shared, setShared, run, checking } from "herdr";
 import { dismissed, justDismissed } from "./popup.js";
 import { fileIcon } from "./fileicons.js";
-import { FILE_LIMIT, COMMIT_LIMIT, repoRoot, loadChanges, listRefs, viewKey, currentKey, baseKey } from "./git.js";
+import { FILE_LIMIT, COMMIT_LIMIT, repoRoot, loadChanges, listRefs, viewKey, currentKey, baseKey, viewedKey, markKey, selection } from "./git.js";
 
 // The side panel: the scope, the branch's commits and the changed files. A file click shows
 // its diff in the review pane to the right of the terminal, which it opens when the tab has none.
+// While a review pane shows these changes, each file has its Viewed checkbox, which the review keeps.
 export class Panel {
   constructor(cx) {
     this.files = []; this.commits = []; this.message = ""; this.handle = cx.focus_handle();
@@ -35,6 +36,8 @@ export class Panel {
     const branchScope = this.scope === "branch", enabled = Boolean(!branchScope && this.message.trim() && this.root && !this.busy && !this.loading);
     const empty = this.error || (this.loading ? "Loading changes…" : !this.root ? "No folder" : this.commit ? "This commit changes no files" : branchScope ? "No changes on this branch" : "No uncommitted changes");
     const current = this.root ? shared(currentKey(this.root, this.on)) : null;
+    const reviewed = this.root ? shared(viewedKey(this.root, this.on)) : null;
+    const viewed = reviewed?.selection === this.selection() ? reviewed.files : {};
     return v_flex().id("branch-changes").relative().size_full().min_h(0).rounded(10).overflow_hidden().bg(t.background).border_1().border_color(t.border).text_color(t.foreground).text_size(13).track_focus(this.handle)
       .on_key_down((e, cx) => {
         if (e.key === "escape" && this.confirming) { this.confirming = null; cx.stop_propagation(); cx.notify(); }
@@ -64,7 +67,7 @@ export class Panel {
         .on_size_change((size, cx) => {
           const width = size.width / (Number(settings().zoom) || 1);
           if (Math.abs(width - (this.listWidth ?? 0)) > 1) { this.listWidth = width; cx.notify(); }
-        }).children(this.files.map((f) => this.fileRow(f, current, t)))
+        }).children(this.files.map((f) => this.fileRow(f, current, viewed[f.path], t)))
         .when(!this.files.length, (e) => e.child(div().p(8).text_color(t.dim).child(empty))))
       .when(this.limited, (el) => el.child(div().px(12).py(4).text_size(11).text_color(t.dim).child(`Showing the first ${FILE_LIMIT.toLocaleString()} changed files`)))
       .when(Boolean(this.note), (e) => e.child(div().px(10).pb(8).text_size(11).text_color(t.ansi1).child(this.note)))
@@ -155,7 +158,7 @@ export class Panel {
     });
   }
 
-  selection() { return `${this.scope}:${this.commit ?? ""}:${this.baseRef ?? ""}`; }
+  selection() { return selection({ scope: this.scope, commit: this.commit, base: this.baseRef }); }
 
   refresh(cx) {
     if (this.loading || this.busy) return;
@@ -203,7 +206,13 @@ export class Panel {
 
   // A changed file. In the Uncommitted scope, hovering shows a discard button; it asks in the row
   // before throwing the changes away.
-  fileRow(f, current, t) {
+  // Asks the review pane to mark a file viewed or not.
+  markViewed(path, viewed) {
+    setShared(markKey(this.root, this.on), { selection: this.selection(), path, viewed, n: Date.now() });
+  }
+
+  // `viewed` is undefined while no review pane shows the file.
+  fileRow(f, current, viewed, t) {
     const parts = f.path.split("/"), name = parts.pop(), shown = f.path === current;
     const row = h_flex().id(`change-${f.path}`).h(28).flex_none().pl(6).pr(4).gap(8).items_center().rounded(7).border_l(2);
     if (this.confirming === f.path) {
@@ -216,19 +225,25 @@ export class Panel {
     const discardable = this.scope === "uncommitted" && !this.busy, hovered = this.hoverFile === f.path;
     const { icon, color } = fileIcon(name), [letter, tone] = statusMark(f, t);
     // The folder loses its start, not its end, when the row is short: the nearest folders say most.
-    const room = Math.floor(((this.listWidth ?? 360) - 12 - 6 - 16 - 8 - name.length * 7.4 - 8 - 14 - 8 - (discardable ? 28 : 0) - 8) / 6.4);
+    const checkable = viewed !== undefined;
+    const room = Math.floor(((this.listWidth ?? 360) - 12 - 6 - 16 - 8 - name.length * 7.4 - 8 - 14 - 8 - (discardable ? 28 : 0) - (checkable ? 28 : 0) - 8) / 6.4);
     const folder = f.from ? `← ${f.from}` : parts.join("/"), shortFolder = folder.length <= room ? folder : room > 2 ? `…${folder.slice(folder.length - room + 1)}` : "";
     return row.cursor_pointer().border_color(shown ? t.accent : "#00000000")
       .when(shown, (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover)).on_click(() => this.review(f.path))
       .on_hover((on, cx) => { if (on) this.hoverFile = f.path; else if (this.hoverFile === f.path) this.hoverFile = null; cx.notify(); })
       .child(svg(icon).size(16).flex_none().text_color(color ?? t.muted))
-      .child(div().flex_none().max_w_full().truncate().text_size(13).child(name))
+      .child(div().flex_none().max_w_full().truncate().text_size(13).when(Boolean(viewed), (e) => e.text_color(t.dim)).child(name))
       .child(div().flex_1().min_w(0).truncate().text_right().text_size(12).text_color(t.dim).child(shortFolder))
       .when(discardable, (e) => e.child(div().id(`discard-${f.path}`).size(20).flex_none().flex().items_center().justify_center().rounded(5)
         .when(!hovered, (e) => e.opacity(0)).text_color(t.muted).hover((s) => s.bg(t.raised).text_color(t.ansi1))
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
         .on_click((_e, cx) => { cx.stop_propagation(); this.confirming = f.path; cx.notify(); })
         .child(svg("mods/branch-changes/discard.svg").size(13))))
+      .when(checkable, (e) => e.child(div().id(`viewed-${f.path}`).size(20).flex_none().flex().items_center().justify_center().rounded(5).hover((s) => s.bg(t.raised))
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .on_click((_e, cx) => { cx.stop_propagation(); this.markViewed(f.path, !viewed); })
+        .child(div().size(14).flex().items_center().justify_center().rounded(3).border_1().text_size(10)
+          .border_color(viewed ? t.accent : t.input).bg(viewed ? t.accent : "#00000000").text_color(t.accent_foreground).child(viewed ? "✓" : ""))))
       .child(div().w(14).flex_none().text_right().font_semibold().text_size(12).text_color(tone).child(letter));
   }
 
