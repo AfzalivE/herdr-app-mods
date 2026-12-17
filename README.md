@@ -25,7 +25,7 @@ Click a file to open a review pane with every diff in one list. Features:
 
 ### open-in
 
-**Open in** in the top bar opens the current worktree in Finder or an app you add. Apps are kept in `~/.config/herdr-app/open-in.json`:
+**Open in** in the top bar opens the current worktree in Finder or an app you add. To add, edit, or delete apps, use **Open in: Customize apps…** in the command palette. It suggests installed apps that match a name. Apps are kept in `~/.config/herdr-app/open-in.json`, which you can also edit:
 
 ```json
 { "apps": [{ "name": "Zed", "command": "zed --existing" }] }
