@@ -33,10 +33,6 @@ Click a file to open a review pane with every diff in one list. Features:
 
 The command gets the folder as its last argument.
 
-### open-html
-
-**Cmd-click** on an `.html` file in a terminal opens it in the default browser.
-
 ## Install
 
 ```sh
